@@ -1,7 +1,7 @@
 import { Stream } from "../Stream";
 import { AsyncQueue } from "../utils/AsyncQueue";
 
-const flushMicrotasks = async (turns = 6) => {
+const flushMicrotasks = async (turns = 15) => {
   for (let i = 0; i < turns; i++) {
     await Promise.resolve();
   }
@@ -609,6 +609,545 @@ describe("Stream", () => {
 
       expect(received).toEqual([1, 10]);
       expect(caught?.message).toBe("throttle-err");
+    });
+  });
+
+  describe("catchError", () => {
+    it("switches to a fallback stream when upstream fails", async () => {
+      const primary = new Stream<number>();
+      const fallback = new Stream<string>();
+
+      const recovered: Stream<number | string> = primary.catchError((err) => {
+        fallback.push(`recovered:${err.message}`);
+        fallback.complete();
+        return fallback;
+      });
+
+      const collected = collect(recovered);
+      await flushMicrotasks();
+
+      primary.push(1);
+      primary.push(2);
+      await flushMicrotasks();
+      primary.error(new Error("primary-down"));
+
+      expect(await collected).toEqual([1, 2, "recovered:primary-down"]);
+    });
+
+    it("re-throws the normalized error when handler is omitted or undefined", async () => {
+      const source = new Stream<number>();
+      const passthrough = source.catchError();
+
+      const collected = collect(passthrough);
+      await flushMicrotasks();
+      source.error("raw-failure");
+
+      await expect(collected).rejects.toThrow("raw-failure");
+
+      const explicitUndefined = new Stream<number>();
+      const withUndefined = explicitUndefined.catchError(undefined);
+      const undefinedRun = collect(withUndefined);
+      await flushMicrotasks();
+      explicitUndefined.error(new Error("explicit-undefined"));
+
+      await expect(undefinedRun).rejects.toThrow("explicit-undefined");
+    });
+
+    it("supports retrying an open source via caught on operator errors", async () => {
+      const source = new Stream<number>();
+      const safe = source
+        .map((n) => {
+          if (n === 2) throw new Error("skip-two");
+          return n * 10;
+        })
+        .catchError((_err, caught) => caught);
+
+      source.push(1);
+      source.push(2);
+      source.push(3);
+      source.complete();
+
+      expect(await collect(safe)).toEqual([10, 30]);
+    });
+
+    it("propagates errors thrown by handler or fallback and forwards unsubscribe to fallback", async () => {
+      const source = new Stream<number>();
+      const rethrown = source.catchError((err) => {
+        throw new Error(`wrapped:${err.message}`);
+      });
+
+      const rethrowRun = collect(rethrown);
+      await flushMicrotasks();
+      source.error(new Error("inner"));
+      await expect(rethrowRun).rejects.toThrow("wrapped:inner");
+
+      const primary = new Stream<string>();
+      const backup = new Stream<string>();
+      const values: string[] = [];
+
+      const unsub = primary.catchError(() => backup).subscribe((v) => values.push(v));
+      await flushMicrotasks();
+      primary.error(new Error("fail"));
+      await flushMicrotasks();
+
+      backup.push("b1");
+      await flushMicrotasks();
+      unsub();
+      await flushMicrotasks();
+
+      backup.push("b2");
+      backup.complete();
+      expect(values).toEqual(["b1"]);
+      expect(await collect(backup)).toEqual(["b2"]);
+    });
+  });
+
+  describe("scan", () => {
+    it("emits running accumulated values per inbound item with a seed", async () => {
+      const source = new Stream<number>();
+      const runningLabels = source.scan((acc, n) => `${acc}->${n}`, "start");
+
+      source.push(1);
+      source.push(2);
+      source.push(3);
+      source.complete();
+
+      expect(await collect(runningLabels)).toEqual(["start->1", "start->1->2", "start->1->2->3"]);
+    });
+
+    it("uses the first item as seed when seed is omitted, and respects explicit undefined seed", async () => {
+      const unseeded = new Stream<number>();
+      unseeded.push(10);
+      unseeded.push(5);
+      unseeded.push(2);
+      unseeded.complete();
+
+      expect(await collect(unseeded.scan((acc, n) => acc + n))).toEqual([10, 15, 17]);
+
+      const explicitUndefined = new Stream<string>();
+      explicitUndefined.push("a");
+      explicitUndefined.push("b");
+      explicitUndefined.complete();
+
+      const seenAcc: Array<string | undefined> = [];
+      const scanned = explicitUndefined.scan<string | undefined>((acc, v) => {
+        seenAcc.push(acc);
+        return v;
+      }, undefined);
+
+      expect(await collect(scanned)).toEqual(["a", "b"]);
+      expect(seenAcc).toEqual([undefined, "a"]);
+    });
+
+    it("emits nothing on an empty stream and works cleanly with take() on unbounded streams", async () => {
+      const empty = new Stream<number>();
+      empty.complete();
+      expect(await collect(empty.scan((acc, n) => acc + n, 0))).toEqual([]);
+
+      const infinite = new Stream<number>();
+      infinite.push(1);
+      infinite.push(2);
+      infinite.push(3);
+      infinite.push(4);
+
+      expect(await collect(infinite.scan((acc, n) => acc + n, 0).take(3))).toEqual([1, 3, 6]);
+      expect(infinite.size).toBe(1);
+    });
+
+    it("isolates accumulator state per consumption and propagates reducer errors", async () => {
+      const source = new Stream<number>();
+      const totals = source.scan((acc, n) => {
+        if (n < 0) throw new Error("negative-scan");
+        return acc + n;
+      }, 0);
+
+      source.push(2);
+      source.push(3);
+      for await (const val of totals) {
+        if (val === 5) break;
+      }
+
+      // Second sequential consumer starts fresh from seed 0
+      source.push(4);
+      source.push(-1);
+      await expect(collect(totals)).rejects.toThrow("negative-scan");
+
+      source.push(7);
+      source.complete();
+      expect(await collect(source)).toEqual([7]);
+    });
+  });
+
+  describe("tap", () => {
+    it("runs side-effect callback without modifying emitted values", async () => {
+      const source = new Stream<number>();
+      const seen: number[] = [];
+
+      const pipeline = source.tap((v) => seen.push(v)).map((v) => v * 2);
+      source.push(1);
+      source.push(2);
+      source.push(3);
+      source.complete();
+
+      expect(await collect(pipeline)).toEqual([2, 4, 6]);
+      expect(seen).toEqual([1, 2, 3]);
+    });
+
+    it("propagates callback errors and releases upstream lock", async () => {
+      const source = new Stream<number>();
+      const tapped = source.tap((v) => {
+        if (v === 2) throw new Error("tap-failed");
+      });
+
+      source.push(1);
+      source.push(2);
+      source.push(3);
+
+      await expect(collect(tapped)).rejects.toThrow("tap-failed");
+
+      source.complete();
+      expect(await collect(source)).toEqual([3]);
+    });
+  });
+
+  describe("distinctUntilChanged", () => {
+    it("drops consecutive duplicates using default === equality and preserves undefined as first value", async () => {
+      const source = new Stream<number | undefined>();
+      source.push(undefined);
+      source.push(undefined);
+      source.push(1);
+      source.push(1);
+      source.push(2);
+      source.push(1);
+      source.complete();
+
+      expect(await collect(source.distinctUntilChanged())).toEqual([undefined, 1, 2, 1]);
+    });
+
+    it("supports custom comparator and isolates state per consumption", async () => {
+      const source = new Stream<{ id: number; name: string }>();
+      const distinct = source.distinctUntilChanged((a, b) => a.id === b.id);
+
+      source.push({ id: 1, name: "a" });
+      source.push({ id: 1, name: "b" });
+      source.push({ id: 2, name: "c" });
+
+      for await (const item of distinct) {
+        if (item.id === 2) break;
+      }
+
+      // Second consumer starts fresh, so { id: 2 } is emitted again
+      source.push({ id: 2, name: "d" });
+      source.complete();
+      expect(await collect(distinct)).toEqual([{ id: 2, name: "d" }]);
+    });
+  });
+
+  describe("bufferCount", () => {
+    it("validates size and emits fixed-size chunks plus trailing partial batch on completion", async () => {
+      const source = new Stream<number>();
+      expect(() => source.bufferCount(0)).toThrow(RangeError);
+      expect(() => source.bufferCount(-1)).toThrow(RangeError);
+      expect(() => source.bufferCount(1.5)).toThrow(RangeError);
+
+      for (let i = 1; i <= 5; i++) source.push(i);
+      source.complete();
+
+      expect(await collect(source.bufferCount(2))).toEqual([[1, 2], [3, 4], [5]]);
+    });
+
+    it("works on unbounded streams with take() and discards partial buffer on early cancel", async () => {
+      const source = new Stream<number>();
+      for (let i = 1; i <= 5; i++) source.push(i);
+
+      expect(await collect(source.bufferCount(2).take(2))).toEqual([
+        [1, 2],
+        [3, 4],
+      ]);
+
+      // Only item 5 remained in source (not flushed as partial batch on abort)
+      source.complete();
+      expect(await collect(source)).toEqual([5]);
+    });
+  });
+
+  describe("bufferTime", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("validates windowMs, emits periodic windows, and flushes non-empty trailing buffer on complete", async () => {
+      const source = new Stream<string>();
+      expect(() => source.bufferTime(0)).toThrow(RangeError);
+      expect(() => source.bufferTime(-10)).toThrow(RangeError);
+      expect(() => source.bufferTime(Number.NaN)).toThrow(RangeError);
+
+      const batches: string[][] = [];
+      let completed = false;
+      const done = new Promise<void>((resolve) => {
+        source.bufferTime(50).subscribe(
+          (batch) => batches.push(batch),
+          undefined,
+          () => {
+            completed = true;
+            resolve();
+          }
+        );
+      });
+
+      source.push("a");
+      source.push("b");
+      await jest.advanceTimersByTimeAsync(50);
+      await flushMicrotasks();
+
+      // Idle window emits []
+      await jest.advanceTimersByTimeAsync(50);
+      await flushMicrotasks();
+
+      source.push("c");
+      await flushMicrotasks();
+      source.complete();
+      await done;
+
+      expect(batches).toEqual([["a", "b"], [], ["c"]]);
+      expect(completed).toBe(true);
+    });
+
+    it("clears interval and discards pending buffer on unsubscribe or upstream error", async () => {
+      const source = new Stream<number>();
+      const batches: number[][] = [];
+      let caught: Error | undefined;
+
+      const unsub = source.bufferTime(50).subscribe((b) => batches.push(b));
+      source.push(1);
+      await jest.advanceTimersByTimeAsync(20);
+      unsub();
+      await jest.advanceTimersByTimeAsync(100);
+      await flushMicrotasks();
+      expect(batches).toEqual([]);
+
+      source.bufferTime(50).subscribe(
+        (b) => batches.push(b),
+        (err) => {
+          caught = err;
+        }
+      );
+
+      source.push(10);
+      await jest.advanceTimersByTimeAsync(20);
+      source.error(new Error("buffer-time-err"));
+      await jest.advanceTimersByTimeAsync(100);
+      await flushMicrotasks();
+
+      expect(batches).toEqual([]);
+      expect(caught?.message).toBe("buffer-time-err");
+    });
+  });
+
+  describe("buffer", () => {
+    it("buffers items until notifier emits, emits [] on empty flush, and unlocks notifier on source complete", async () => {
+      const source = new Stream<number>();
+      const notifier = new Stream<string>();
+
+      const collected = collect(source.buffer(notifier));
+      await flushMicrotasks();
+
+      source.push(1);
+      source.push(2);
+      await flushMicrotasks();
+      notifier.push("flush-1");
+      await flushMicrotasks();
+
+      // Empty flush emits []
+      notifier.push("flush-empty");
+      await flushMicrotasks();
+
+      source.push(3);
+      await flushMicrotasks();
+      source.complete();
+
+      expect(await collected).toEqual([[1, 2], [], [3]]);
+
+      // Notifier lock was released when source completed
+      notifier.push("after-source-complete");
+      notifier.complete();
+      expect(await collect(notifier)).toEqual(["after-source-complete"]);
+    });
+
+    it("continues buffering and flushes trailing items if notifier completes before source", async () => {
+      const source = new Stream<number>();
+      const notifier = new Stream<void>();
+
+      const collected = collect(source.buffer(notifier));
+      await flushMicrotasks();
+
+      source.push(10);
+      await flushMicrotasks();
+      notifier.push(undefined);
+      notifier.complete();
+      await flushMicrotasks();
+
+      source.push(20);
+      source.push(30);
+      source.complete();
+
+      expect(await collected).toEqual([[10], [20, 30]]);
+    });
+
+    it("propagates notifier errors and unlocks both source and notifier on unsubscribe", async () => {
+      const source = new Stream<number>();
+      const notifier = new Stream<string>();
+      const batches: number[][] = [];
+
+      const unsub = source.buffer(notifier).subscribe((b) => batches.push(b));
+      await flushMicrotasks();
+
+      source.push(1);
+      await flushMicrotasks();
+      notifier.push("go");
+      await flushMicrotasks();
+
+      source.push(2);
+      await flushMicrotasks();
+      unsub();
+      await flushMicrotasks();
+
+      expect(batches).toEqual([[1]]);
+
+      // Both source and notifier are unlocked; now verify notifier error propagation
+      const errRun = collect(source.buffer(notifier));
+      await flushMicrotasks();
+      notifier.error(new Error("notifier-failed"));
+      await expect(errRun).rejects.toThrow("notifier-failed");
+
+      source.push(3);
+      source.complete();
+      expect(await collect(source)).toEqual([3]);
+    });
+
+    it("flushes immediately when optional maxSize is reached and validates maxSize", async () => {
+      const source = new Stream<number>();
+      const notifier = new Stream<string>();
+
+      expect(() => source.buffer(notifier, 0)).toThrow(RangeError);
+      expect(() => source.buffer(notifier, -2)).toThrow(RangeError);
+      expect(() => source.buffer(notifier, 1.5)).toThrow(RangeError);
+
+      const batches: number[][] = [];
+      const done = new Promise<void>((resolve) => {
+        source.buffer(notifier, 2).subscribe(
+          (b) => batches.push(b),
+          undefined,
+          () => resolve()
+        );
+      });
+
+      await flushMicrotasks();
+
+      // Reaches maxSize (2) without notifier emitting -> auto-flushes [1, 2]
+      source.push(1);
+      source.push(2);
+      await flushMicrotasks();
+      expect(batches).toEqual([[1, 2]]);
+
+      // Partial item [3] flushed by notifier
+      source.push(3);
+      await flushMicrotasks();
+      notifier.push("flush");
+      await flushMicrotasks();
+      expect(batches).toEqual([[1, 2], [3]]);
+
+      // Trailing [4] flushed on completion
+      source.push(4);
+      source.complete();
+      await done;
+      expect(batches).toEqual([[1, 2], [3], [4]]);
+    });
+  });
+
+  describe("Stream.fromEvent", () => {
+    it("attaches lazily on subscribe, emits dispatched events, and removes listener on unsubscribe", async () => {
+      const target = new EventTarget();
+      const addSpy = jest.spyOn(target, "addEventListener");
+      const removeSpy = jest.spyOn(target, "removeEventListener");
+
+      const clicks = Stream.fromEvent<CustomEvent<number>>(target, "ping");
+      expect(addSpy).not.toHaveBeenCalled();
+
+      const seen: number[] = [];
+      const unsub = clicks.subscribe((e) => seen.push(e.detail));
+      await flushMicrotasks();
+      expect(addSpy).toHaveBeenCalledTimes(1);
+
+      target.dispatchEvent(new CustomEvent("ping", { detail: 1 }));
+      target.dispatchEvent(new CustomEvent("ping", { detail: 2 }));
+      await flushMicrotasks();
+      expect(seen).toEqual([1, 2]);
+
+      unsub();
+      await flushMicrotasks();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+
+      target.dispatchEvent(new CustomEvent("ping", { detail: 3 }));
+      await flushMicrotasks();
+      expect(seen).toEqual([1, 2]);
+    });
+
+    it("supports pull consumption, take(), and { once: true } listener options", async () => {
+      const target = new EventTarget();
+      const events = Stream.fromEvent<CustomEvent<string>>(target, "msg");
+
+      const pulled = collect(events.take(2).map((e) => e.detail));
+      await flushMicrotasks();
+
+      target.dispatchEvent(new CustomEvent("msg", { detail: "a" }));
+      target.dispatchEvent(new CustomEvent("msg", { detail: "b" }));
+      target.dispatchEvent(new CustomEvent("msg", { detail: "c" }));
+
+      expect(await pulled).toEqual(["a", "b"]);
+
+      // { once: true } completes automatically after the first event
+      const onceStream = Stream.fromEvent<CustomEvent<string>>(target, "single", { once: true });
+      const onceDone = collect(onceStream.map((e) => e.detail));
+      await flushMicrotasks();
+      target.dispatchEvent(new CustomEvent("single", { detail: "only" }));
+
+      expect(await onceDone).toEqual(["only"]);
+    });
+
+    it("works as a notifier stream for buffer() and cleans up on completion", async () => {
+      const target = new EventTarget();
+      const removeSpy = jest.spyOn(target, "removeEventListener");
+      const source = new Stream<number>();
+
+      const batches: number[][] = [];
+      const done = new Promise<void>((resolve) => {
+        source.buffer(Stream.fromEvent(target, "flush")).subscribe(
+          (b) => batches.push(b),
+          undefined,
+          () => resolve()
+        );
+      });
+
+      await flushMicrotasks();
+
+      source.push(1);
+      source.push(2);
+      await flushMicrotasks();
+      target.dispatchEvent(new Event("flush"));
+      await flushMicrotasks();
+
+      source.push(3);
+      await flushMicrotasks();
+      source.complete();
+      await done;
+
+      expect(batches).toEqual([[1, 2], [3]]);
+      expect(removeSpy).toHaveBeenCalledTimes(1);
     });
   });
 });

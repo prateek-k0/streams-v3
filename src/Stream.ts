@@ -3,6 +3,30 @@ import { AsyncQueue } from "./utils/AsyncQueue";
 
 export type StreamSource<T> = (signal?: AbortSignal) => AsyncGenerator<T, void, void>;
 
+export interface EventListenerOptionsLike {
+  capture?: boolean;
+}
+
+export interface AddEventListenerOptionsLike extends EventListenerOptionsLike {
+  once?: boolean;
+  passive?: boolean;
+  signal?: AbortSignal;
+}
+
+/** Browser-compatible EventTarget contract (`window`, `document`, `HTMLElement`, `EventTarget`). */
+export interface EventTargetLike {
+  addEventListener(
+    type: string,
+    listener: (event: any) => void,
+    options?: boolean | AddEventListenerOptionsLike
+  ): void;
+  removeEventListener(
+    type: string,
+    listener: (event: any) => void,
+    options?: boolean | EventListenerOptionsLike
+  ): void;
+}
+
 /** Creates a child AbortController linked to `downstream` so either side can abort upstream. */
 function createLinkedAbort(downstream?: AbortSignal) {
   const controller = new AbortController();
@@ -19,30 +43,30 @@ function createLinkedAbort(downstream?: AbortSignal) {
 }
 
 /**
- * Shared pump scaffold for time-based operators (`debounce`, `throttle`) that must pull
- * upstream continuously while pushing timed emissions into a downstream {@link AsyncQueue}.
+ * Shared scaffold for operators that pull upstream continuously and push emissions into
+ * an internal {@link AsyncQueue} buffer independently of downstream pull pace.
  */
-function withTimedPump<T>(
+function withBufferedPump<T, R = T>(
   upstream: StreamSource<T>,
   setup: (
-    outputQueue: AsyncQueue<T>,
+    outputQueue: AsyncQueue<R>,
     signal: AbortSignal
   ) => {
     onValue: (value: T) => void;
     onComplete?: () => void;
     onReset: () => void;
   }
-): Stream<T> {
-  return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+): Stream<R> {
+  return new Stream<R>(async function* (signal?: AbortSignal): AsyncGenerator<R, void, void> {
     if (signal?.aborted) {
       return;
     }
 
-    const outputQueue = new AsyncQueue<T>();
+    const outputQueue = new AsyncQueue<R>();
     const { controller, cleanup } = createLinkedAbort(signal);
     const { onValue, onComplete, onReset } = setup(outputQueue, controller.signal);
 
-    // Pull upstream continuously so timing windows run independently of consumer pull pace.
+    // Pull upstream continuously so emission scheduling runs independently of consumer pull pace.
     (async () => {
       try {
         for await (const value of upstream(controller.signal)) {
@@ -88,6 +112,44 @@ export class Stream<T> implements Streamable<T> {
       this._queue = queueOrSource;
       this._consume = (signal) => queueOrSource.consume(signal);
     }
+  }
+
+  /**
+   * Creates a lazy Stream from any browser or standard `EventTarget` (`addEventListener` / `removeEventListener`).
+   * Attaches the listener when consumed and removes it automatically on cancel, completion, or `break`.
+   */
+  static fromEvent<E = Event>(
+    target: EventTargetLike,
+    eventName: string,
+    options?: boolean | AddEventListenerOptionsLike
+  ): Stream<E> {
+    return new Stream<E>(async function* (signal?: AbortSignal): AsyncGenerator<E, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const queue = new AsyncQueue<E>();
+      const listener = (event: E) => {
+        queue.enqueue(event);
+        if (typeof options === "object" && options !== null && options.once) {
+          queue.close();
+        }
+      };
+
+      const onAbort = () => {
+        queue.close();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      target.addEventListener(eventName, listener, options);
+
+      try {
+        yield* queue.consume(signal);
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        target.removeEventListener(eventName, listener, options);
+        queue.close();
+      }
+    });
   }
 
   private _requireQueue(action: string): AsyncQueue<T> {
@@ -146,6 +208,98 @@ export class Stream<T> implements Streamable<T> {
         if (predicate(value)) {
           yield value;
         }
+      }
+    });
+  }
+
+  /**
+   * Accumulates upstream values with `reducer`, emitting the running result per inbound item.
+   * When `seed` is omitted, the first inbound item seeds the accumulator and is emitted as-is.
+   */
+  scan(reducer: (acc: T, value: T) => T): Stream<T>;
+  scan<A>(reducer: (acc: A, value: T) => A, seed: A): Stream<A>;
+  scan<A = T>(reducer: (acc: A, value: T) => A, ...seedArg: [] | [A]): Stream<A> {
+    const upstream = this._consume;
+    const hasSeed = seedArg.length > 0;
+    const initialSeed = seedArg[0] as A;
+
+    return new Stream<A>(async function* (signal?: AbortSignal): AsyncGenerator<A, void, void> {
+      let hasAcc = hasSeed;
+      let acc = initialSeed;
+
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        if (!hasAcc) {
+          acc = value as unknown as A;
+          hasAcc = true;
+        } else {
+          acc = reducer(acc, value);
+        }
+        yield acc;
+      }
+    });
+  }
+
+  /** Runs a side-effect callback for each emitted value and forwards the value unchanged. */
+  tap(fn: (value: T) => void): Stream<T> {
+    const upstream = this._consume;
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        fn(value);
+        yield value;
+      }
+    });
+  }
+
+  /** Suppresses consecutive duplicate values using `equals` (defaults to strict `===` equality). */
+  distinctUntilChanged(equals: (prev: T, curr: T) => boolean = (a, b) => a === b): Stream<T> {
+    const upstream = this._consume;
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      let hasPrev = false;
+      let prev: T;
+
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        if (!hasPrev || !equals(prev!, value)) {
+          hasPrev = true;
+          prev = value;
+          yield value;
+        }
+      }
+    });
+  }
+
+  /** Collects inbound items into arrays of `size` and emits each batch; flushes a partial batch on completion. */
+  bufferCount(size: number): Stream<T[]> {
+    if (!Number.isInteger(size) || size <= 0) {
+      throw new RangeError("bufferCount size must be a positive integer.");
+    }
+
+    const upstream = this._consume;
+    return new Stream<T[]>(async function* (signal?: AbortSignal): AsyncGenerator<T[], void, void> {
+      let buffer: T[] = [];
+
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        buffer.push(value);
+        if (buffer.length >= size) {
+          const chunk = buffer;
+          buffer = [];
+          yield chunk;
+        }
+      }
+
+      if (!signal?.aborted && buffer.length > 0) {
+        yield buffer;
       }
     });
   }
@@ -281,7 +435,7 @@ export class Stream<T> implements Streamable<T> {
    * on cancellation or error, pending timers and remaining queued items are discarded.
    */
   debounce(delayMs: number): Stream<T> {
-    return withTimedPump(this._consume, (outputQueue, signal) => {
+    return withBufferedPump(this._consume, (outputQueue, signal) => {
       let timerId: ReturnType<typeof setTimeout> | null = null;
       let hasPending = false;
       let pendingValue: T | undefined;
@@ -334,7 +488,7 @@ export class Stream<T> implements Streamable<T> {
    * on cancellation or error, pending timers and remaining queued items are discarded.
    */
   throttle(delayMs: number): Stream<T> {
-    return withTimedPump(this._consume, (outputQueue) => {
+    return withBufferedPump(this._consume, (outputQueue) => {
       let timerId: ReturnType<typeof setTimeout> | null = null;
       let throttled = false;
 
@@ -365,6 +519,149 @@ export class Stream<T> implements Streamable<T> {
           throttled = false;
         },
       };
+    });
+  }
+
+  /**
+   * Collects inbound items over fixed `windowMs` intervals and emits each window as an array.
+   * Flushes any non-empty trailing buffer on upstream completion; discards timers and items on cancel or error.
+   */
+  bufferTime(windowMs: number): Stream<T[]> {
+    if (!Number.isFinite(windowMs) || windowMs <= 0) {
+      throw new RangeError("bufferTime windowMs must be a positive number.");
+    }
+
+    return withBufferedPump<T, T[]>(this._consume, (outputQueue, signal) => {
+      let buffer: T[] = [];
+      let intervalId: ReturnType<typeof setInterval> | null = setInterval(() => {
+        if (signal.aborted) {
+          return;
+        }
+        const chunk = buffer;
+        buffer = [];
+        outputQueue.enqueue(chunk);
+      }, windowMs);
+
+      const clearWindow = () => {
+        if (intervalId !== null) {
+          clearInterval(intervalId);
+          intervalId = null;
+        }
+      };
+
+      return {
+        onValue(value: T) {
+          buffer.push(value);
+        },
+        onComplete() {
+          clearWindow();
+          if (buffer.length > 0) {
+            const chunk = buffer;
+            buffer = [];
+            outputQueue.enqueue(chunk);
+          }
+        },
+        onReset() {
+          clearWindow();
+          buffer = [];
+        },
+      };
+    });
+  }
+
+  /**
+   * Collects inbound items and emits the buffered array whenever `notifier` emits,
+   * or immediately when `maxSize` (if provided) is reached.
+   * Flushes any non-empty trailing buffer on upstream completion; discards buffered items on cancel or error.
+   */
+  buffer<N>(notifier: Stream<N>, maxSize?: number): Stream<T[]> {
+    if (maxSize !== undefined && (!Number.isInteger(maxSize) || maxSize <= 0)) {
+      throw new RangeError("buffer maxSize must be a positive integer.");
+    }
+
+    const notify = notifier._consume;
+    return withBufferedPump<T, T[]>(this._consume, (outputQueue, signal) => {
+      let buffer: T[] = [];
+
+      const flush = () => {
+        const chunk = buffer;
+        buffer = [];
+        outputQueue.enqueue(chunk);
+      };
+
+      // Listen to notifier concurrently; each emission flushes the current buffer.
+      (async () => {
+        try {
+          for await (const _ of notify(signal)) {
+            if (signal.aborted) {
+              return;
+            }
+            flush();
+          }
+        } catch (err) {
+          buffer = [];
+          outputQueue.fail(err);
+        }
+      })();
+
+      return {
+        onValue(value: T) {
+          buffer.push(value);
+          if (maxSize !== undefined && buffer.length >= maxSize) {
+            flush();
+          }
+        },
+        onComplete() {
+          if (buffer.length > 0) {
+            flush();
+          }
+        },
+        onReset() {
+          buffer = [];
+        },
+      };
+    });
+  }
+
+  /**
+   * Catches upstream errors and switches to the fallback stream returned by `handler`.
+   * If `handler` is omitted (`undefined`), re-throws the normalized error downstream.
+   */
+  catchError(): Stream<T>;
+  catchError<R = T>(
+    handler?: (error: Error, caught: Stream<T>) => Stream<R>
+  ): Stream<T | R>;
+  catchError<R = T>(
+    handler?: (error: Error, caught: Stream<T>) => Stream<R>
+  ): Stream<T | R> {
+    const upstream = this._consume;
+    const self = this;
+
+    return new Stream<T | R>(async function* (
+      signal?: AbortSignal
+    ): AsyncGenerator<T | R, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      try {
+        for await (const value of upstream(signal)) {
+          if (signal?.aborted) {
+            return;
+          }
+          yield value;
+        }
+      } catch (err) {
+        if (signal?.aborted) {
+          return;
+        }
+        const normalized = err instanceof Error ? err : new Error(String(err));
+        if (!handler) {
+          throw normalized;
+        }
+        const fallback = handler(normalized, self);
+        yield* fallback._consume(signal);
+      }
     });
   }
 
