@@ -331,12 +331,12 @@ describe("Stream", () => {
     });
   });
 
-  describe("takeUntil", () => {
+  describe("takeWhile", () => {
     it("yields values while predicate returns true and stops when predicate returns false", async () => {
       const source = new Stream<number>();
       for (let i = 1; i <= 5; i++) source.push(i);
 
-      expect(await collect(source.takeUntil((n) => n < 4))).toEqual([1, 2, 3]);
+      expect(await collect(source.takeWhile((n) => n < 4))).toEqual([1, 2, 3]);
       expect(source.isClosed).toBe(false);
       expect(source.size).toBe(1);
 
@@ -351,7 +351,7 @@ describe("Stream", () => {
 
       await new Promise<void>((resolve) => {
         source
-          .takeUntil((v) => v !== "STOP")
+          .takeWhile((v) => v !== "STOP")
           .subscribe(
             (v) => values.push(v),
             undefined,
@@ -372,12 +372,94 @@ describe("Stream", () => {
 
       await expect(
         collect(
-          source.takeUntil((v) => {
+          source.takeWhile((v) => {
             if (v === "after") throw new Error("pred-err");
             return true;
           })
         )
       ).rejects.toThrow("pred-err");
+    });
+  });
+
+  describe("skip", () => {
+    it("skips the first count items and emits all remaining items", async () => {
+      const source = new Stream<number>();
+      for (let i = 1; i <= 5; i++) source.push(i);
+      source.complete();
+
+      expect(await collect(source.skip(2))).toEqual([3, 4, 5]);
+    });
+
+    it("emits all items when count <= 0 or NaN and isolates skip counter per consumer", async () => {
+      const all = new Stream<number>();
+      all.push(1);
+      all.push(2);
+      all.complete();
+
+      expect(await collect(all.skip(0))).toEqual([1, 2]);
+
+      const neg = new Stream<number>();
+      neg.push(1);
+      neg.complete();
+      expect(await collect(neg.skip(-3))).toEqual([1]);
+
+      const nanStream = new Stream<number>();
+      nanStream.push(1);
+      nanStream.complete();
+      expect(await collect(nanStream.skip(Number.NaN))).toEqual([1]);
+
+      const reusable = new Stream<number>();
+      const skipped = reusable.skip(1);
+      reusable.push(10);
+      reusable.push(20);
+      for await (const val of skipped) {
+        if (val === 20) break;
+      }
+
+      reusable.push(30);
+      reusable.push(40);
+      reusable.complete();
+      expect(await collect(skipped)).toEqual([40]);
+    });
+  });
+
+  describe("skipWhile", () => {
+    it("skips items while predicate is true, then emits all remaining items without re-testing", async () => {
+      const source = new Stream<number>();
+      const calls: number[] = [];
+      const stream = source.skipWhile((n) => {
+        calls.push(n);
+        return n < 3;
+      });
+
+      for (const n of [1, 2, 3, 1, 2]) source.push(n);
+      source.complete();
+
+      expect(await collect(stream)).toEqual([3, 1, 2]);
+      expect(calls).toEqual([1, 2, 3]);
+    });
+
+    it("emits nothing if all items match predicate and propagates predicate errors", async () => {
+      const allSkipped = new Stream<number>();
+      allSkipped.push(1);
+      allSkipped.push(2);
+      allSkipped.complete();
+      expect(await collect(allSkipped.skipWhile(() => true))).toEqual([]);
+
+      const failing = new Stream<number>();
+      const stream = failing.skipWhile((n) => {
+        if (n === 2) throw new Error("skip-err");
+        return true;
+      });
+
+      failing.push(1);
+      failing.push(2);
+      failing.push(3);
+
+      await expect(collect(stream)).rejects.toThrow("skip-err");
+
+      failing.complete();
+      expect(await collect(failing)).toEqual([3]);
     });
   });
 
@@ -1148,6 +1230,345 @@ describe("Stream", () => {
 
       expect(batches).toEqual([[1, 2], [3]]);
       expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("Stream.interval", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("validates intervalMs and emits 0, 1, 2... every intervalMs until stopped", async () => {
+      expect(() => Stream.interval(-1)).toThrow(RangeError);
+      expect(() => Stream.interval(Number.NaN)).toThrow(RangeError);
+      expect(() => Stream.interval(Number.POSITIVE_INFINITY)).toThrow(RangeError);
+
+      const values: number[] = [];
+      const done = new Promise<void>((resolve) => {
+        Stream.interval(50)
+          .take(3)
+          .subscribe(
+            (v) => values.push(v),
+            undefined,
+            () => resolve()
+          );
+      });
+
+      await flushMicrotasks();
+      expect(values).toEqual([]);
+
+      await jest.advanceTimersByTimeAsync(50);
+      await flushMicrotasks();
+      expect(values).toEqual([0]);
+
+      await jest.advanceTimersByTimeAsync(50);
+      await flushMicrotasks();
+      expect(values).toEqual([0, 1]);
+
+      await jest.advanceTimersByTimeAsync(50);
+      await done;
+      expect(values).toEqual([0, 1, 2]);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("clears the interval timer on unsubscribe", async () => {
+      const values: number[] = [];
+      const unsub = Stream.interval(25).subscribe((v) => values.push(v));
+
+      await jest.advanceTimersByTimeAsync(60);
+      await flushMicrotasks();
+      expect(values).toEqual([0, 1]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      unsub();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+
+      await jest.advanceTimersByTimeAsync(100);
+      expect(values).toEqual([0, 1]);
+    });
+  });
+
+  describe("Stream.from", () => {
+    it("creates streams from synchronous iterables and infinite generators with cleanup", async () => {
+      expect(await collect(Stream.from([10, 20, 30]))).toEqual([10, 20, 30]);
+      expect(await collect(Stream.from(new Set(["x", "y"])))).toEqual(["x", "y"]);
+
+      let cleanedUp = false;
+      function* naturals() {
+        try {
+          let i = 0;
+          while (true) {
+            yield i++;
+          }
+        } finally {
+          cleanedUp = true;
+        }
+      }
+
+      expect(await collect(Stream.from(naturals()).take(4))).toEqual([0, 1, 2, 3]);
+      expect(cleanedUp).toBe(true);
+    });
+
+    it("creates streams from async generators and forwards abort when wrapping another Stream", async () => {
+      async function* asyncSeq() {
+        yield "a";
+        yield "b";
+        yield "c";
+      }
+
+      expect(await collect(Stream.from(asyncSeq()))).toEqual(["a", "b", "c"]);
+
+      const inner = new Stream<number>();
+      const wrapped = Stream.from(inner);
+      const seen: number[] = [];
+
+      const unsub = wrapped.subscribe((v) => seen.push(v));
+      inner.push(1);
+      await flushMicrotasks();
+      unsub();
+      await flushMicrotasks();
+
+      expect(seen).toEqual([1]);
+      inner.push(2);
+      inner.complete();
+      expect(await collect(inner)).toEqual([2]);
+    });
+  });
+
+  describe("switchMap", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("cancels the previous inner stream on a new outer emission and waits for the latest inner stream on outer complete", async () => {
+      const outer = new Stream<string>();
+      const results: string[] = [];
+      let completed = false;
+
+      const done = new Promise<void>((resolve) => {
+        outer
+          .switchMap((id) => Stream.interval(20).take(3).map((i) => `${id}${i}`))
+          .subscribe(
+            (v) => results.push(v),
+            undefined,
+            () => {
+              completed = true;
+              resolve();
+            }
+          );
+      });
+
+      outer.push("A");
+      await jest.advanceTimersByTimeAsync(45);
+      await flushMicrotasks();
+      expect(results).toEqual(["A0", "A1"]);
+
+      // Switching to "B" aborts "A" before "A2" fires, then outer completes while "B" is still running
+      outer.push("B");
+      await flushMicrotasks();
+      outer.complete();
+      await flushMicrotasks();
+      expect(completed).toBe(false);
+
+      await jest.advanceTimersByTimeAsync(60);
+      await done;
+
+      expect(results).toEqual(["A0", "A1", "B0", "B1", "B2"]);
+      expect(completed).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("completes immediately when outer completes with no active inner stream", async () => {
+      const empty = new Stream<number>();
+      empty.complete();
+      expect(await collect(empty.switchMap((n) => Stream.from([n])))).toEqual([]);
+    });
+
+    it("aborts active inner stream and outer stream on unsubscribe or take()", async () => {
+      const outer = new Stream<string>();
+      const results: string[] = [];
+
+      const unsub = outer
+        .switchMap((id) => Stream.interval(20).map((i) => `${id}${i}`))
+        .subscribe((v) => results.push(v));
+
+      outer.push("X");
+      await jest.advanceTimersByTimeAsync(20);
+      await flushMicrotasks();
+      expect(results).toEqual(["X0"]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      unsub();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+
+      // Outer is unlocked and reusable after unsubscribe
+      outer.push("Y");
+      outer.complete();
+      expect(await collect(outer)).toEqual(["Y"]);
+    });
+
+    it("propagates errors from project(), inner stream, and outer stream while cleaning up", async () => {
+      const outer1 = new Stream<number>();
+      const projErr = collect(
+        outer1.switchMap((n) => {
+          if (n === 2) throw new Error("project-boom");
+          return Stream.from([n]);
+        })
+      );
+      await flushMicrotasks();
+      outer1.push(1);
+      await flushMicrotasks();
+      outer1.push(2);
+      await expect(projErr).rejects.toThrow("project-boom");
+
+      const outer2 = new Stream<string>();
+      const innerFail = new Stream<string>();
+      const innerErr = collect(outer2.switchMap(() => innerFail));
+      await flushMicrotasks();
+      outer2.push("start");
+      await flushMicrotasks();
+      innerFail.error(new Error("inner-boom"));
+      await expect(innerErr).rejects.toThrow("inner-boom");
+
+      // Outer stream was unlocked when inner failed
+      outer2.push("after-inner-err");
+      outer2.complete();
+      expect(await collect(outer2)).toEqual(["after-inner-err"]);
+
+      const outer3 = new Stream<string>();
+      const outerErr = collect(outer3.switchMap(() => Stream.interval(20)));
+      await flushMicrotasks();
+      outer3.push("running");
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(1);
+
+      outer3.error(new Error("outer-boom"));
+      await expect(outerErr).rejects.toThrow("outer-boom");
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("mergeMap", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("runs all projected inner streams concurrently and completes only after outer and all inner streams complete", async () => {
+      const outer = new Stream<string>();
+      const results: string[] = [];
+      let completed = false;
+
+      const done = new Promise<void>((resolve) => {
+        outer
+          .mergeMap((id) => Stream.interval(20).take(3).map((i) => `${id}${i}`))
+          .subscribe(
+            (v) => results.push(v),
+            undefined,
+            () => {
+              completed = true;
+              resolve();
+            }
+          );
+      });
+
+      outer.push("A");
+      await jest.advanceTimersByTimeAsync(10);
+      outer.push("B");
+      await flushMicrotasks();
+      outer.complete();
+
+      await jest.advanceTimersByTimeAsync(20); // t=30: A0 (20), B0 (30)
+      await flushMicrotasks();
+      expect(results).toEqual(["A0", "B0"]);
+      expect(completed).toBe(false);
+
+      await jest.advanceTimersByTimeAsync(50); // finishes A1, B1, A2, B2
+      await done;
+
+      expect(results).toEqual(["A0", "B0", "A1", "B1", "A2", "B2"]);
+      expect(completed).toBe(true);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("completes immediately when outer completes empty", async () => {
+      const empty = new Stream<number>();
+      empty.complete();
+      expect(await collect(empty.mergeMap((n) => Stream.from([n])))).toEqual([]);
+    });
+
+    it("aborts outer and all active inner streams on unsubscribe", async () => {
+      const outer = new Stream<string>();
+      const results: string[] = [];
+
+      const unsub = outer
+        .mergeMap((id) => Stream.interval(20).map((i) => `${id}${i}`))
+        .subscribe((v) => results.push(v));
+
+      outer.push("A");
+      outer.push("B");
+      await jest.advanceTimersByTimeAsync(20);
+      await flushMicrotasks();
+      expect(results).toEqual(["A0", "B0"]);
+      expect(jest.getTimerCount()).toBe(2);
+
+      unsub();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+
+      outer.push("C");
+      outer.complete();
+      expect(await collect(outer)).toEqual(["C"]);
+    });
+
+    it("propagates errors from project(), inner stream, or outer stream and aborts sibling timers", async () => {
+      const outer1 = new Stream<number>();
+      const projErr = collect(
+        outer1.mergeMap((n) => {
+          if (n === 2) throw new Error("mergeMap-proj-err");
+          return Stream.interval(20);
+        })
+      );
+      await flushMicrotasks();
+      outer1.push(1);
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(1);
+
+      outer1.push(2);
+      await expect(projErr).rejects.toThrow("mergeMap-proj-err");
+      expect(jest.getTimerCount()).toBe(0);
+
+      const outer2 = new Stream<string>();
+      const failingInner = new Stream<string>();
+      const innerErr = collect(
+        outer2.mergeMap((k) => (k === "bad" ? failingInner : Stream.interval(20).map(String)))
+      );
+      await flushMicrotasks();
+      outer2.push("good");
+      outer2.push("bad");
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(1);
+
+      failingInner.error(new Error("inner-merge-boom"));
+      await expect(innerErr).rejects.toThrow("inner-merge-boom");
+      expect(jest.getTimerCount()).toBe(0);
+
+      outer2.push("after-err");
+      outer2.complete();
+      expect(await collect(outer2)).toEqual(["after-err"]);
     });
   });
 });

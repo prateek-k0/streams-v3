@@ -152,6 +152,65 @@ export class Stream<T> implements Streamable<T> {
     });
   }
 
+  /**
+   * Creates an infinite Stream emitting sequential integers (0, 1, 2, ...) every `intervalMs`.
+   * Clears the interval timer automatically on cancellation, `take()`, or `break`.
+   */
+  static interval(intervalMs: number): Stream<number> {
+    if (!Number.isFinite(intervalMs) || intervalMs < 0) {
+      throw new RangeError("interval intervalMs must be a non-negative finite number.");
+    }
+
+    return new Stream<number>(async function* (
+      signal?: AbortSignal
+    ): AsyncGenerator<number, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const queue = new AsyncQueue<number>();
+      let count = 0;
+      const intervalId = setInterval(() => {
+        queue.enqueue(count++);
+      }, intervalMs);
+
+      const onAbort = () => {
+        clearInterval(intervalId);
+        queue.close();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        yield* queue.consume(signal);
+      } finally {
+        clearInterval(intervalId);
+        signal?.removeEventListener("abort", onAbort);
+        queue.close();
+      }
+    });
+  }
+
+  /** Creates a lazy Stream from any synchronous `Iterable` or `AsyncIterable` (including generators). */
+  static from<T>(source: Iterable<T> | AsyncIterable<T>): Stream<T> {
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      if (source instanceof Stream) {
+        yield* source._consume(signal);
+        return;
+      }
+
+      for await (const value of source) {
+        if (signal?.aborted) {
+          return;
+        }
+        yield value;
+      }
+    });
+  }
+
   private _requireQueue(action: string): AsyncQueue<T> {
     if (this._queue === null) {
       throw new Error(`Cannot call ${action}() on a derived or source-backed Stream.`);
@@ -332,8 +391,8 @@ export class Stream<T> implements Streamable<T> {
     });
   }
 
-  /** Emits values until `predicate` returns false, then ends upstream consumption via an AbortController. */
-  takeUntil(predicate: (value: T) => boolean): Stream<T> {
+  /** Emits values while `predicate` returns true, then ends upstream consumption via an AbortController. */
+  takeWhile(predicate: (value: T) => boolean): Stream<T> {
     const upstream = this._consume;
     return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
       if (signal?.aborted) {
@@ -354,6 +413,46 @@ export class Stream<T> implements Streamable<T> {
         }
       } finally {
         cleanup();
+      }
+    });
+  }
+
+  /** Skips the first `count` values and emits all subsequent values. */
+  skip(count: number): Stream<T> {
+    const upstream = this._consume;
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      let skipped = 0;
+
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        if (skipped < count) {
+          skipped++;
+          continue;
+        }
+        yield value;
+      }
+    });
+  }
+
+  /** Skips values while `predicate` returns true, then emits that first failing item and all subsequent values. */
+  skipWhile(predicate: (value: T) => boolean): Stream<T> {
+    const upstream = this._consume;
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      let skipping = true;
+
+      for await (const value of upstream(signal)) {
+        if (signal?.aborted) {
+          return;
+        }
+        if (skipping) {
+          if (predicate(value)) {
+            continue;
+          }
+          skipping = false;
+        }
+        yield value;
       }
     });
   }
@@ -661,6 +760,190 @@ export class Stream<T> implements Streamable<T> {
         }
         const fallback = handler(normalized, self);
         yield* fallback._consume(signal);
+      }
+    });
+  }
+
+  /**
+   * Maps each upstream value to an inner Stream, aborting any previously active inner Stream
+   * via AbortController whenever a new upstream value arrives ("latest wins").
+   */
+  switchMap<R>(project: (value: T) => Stream<R>): Stream<R> {
+    const upstream = this._consume;
+
+    return new Stream<R>(async function* (signal?: AbortSignal): AsyncGenerator<R, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const outputQueue = new AsyncQueue<R>();
+      const { controller, cleanup } = createLinkedAbort(signal);
+
+      let outerDone = false;
+      let activeInnerToken: symbol | null = null;
+      let innerCleanup: (() => void) | null = null;
+
+      const abortInner = () => {
+        activeInnerToken = null;
+        if (innerCleanup !== null) {
+          const runCleanup = innerCleanup;
+          innerCleanup = null;
+          runCleanup();
+        }
+      };
+
+      const maybeClose = () => {
+        if (outerDone && activeInnerToken === null) {
+          outputQueue.close();
+        }
+      };
+
+      const failAll = (err: unknown) => {
+        abortInner();
+        controller.abort();
+        outputQueue.fail(err);
+      };
+
+      // Pull outer stream continuously so newer arrivals can cancel the active inner stream immediately.
+      (async () => {
+        try {
+          for await (const value of upstream(controller.signal)) {
+            if (controller.signal.aborted) {
+              return;
+            }
+
+            abortInner();
+
+            const innerStream = project(value);
+            const token = Symbol("SwitchMapInner");
+            const linked = createLinkedAbort(controller.signal);
+            activeInnerToken = token;
+            innerCleanup = linked.cleanup;
+
+            (async () => {
+              try {
+                for await (const innerValue of innerStream._consume(linked.controller.signal)) {
+                  if (linked.controller.signal.aborted || activeInnerToken !== token) {
+                    return;
+                  }
+                  outputQueue.enqueue(innerValue);
+                }
+              } catch (err) {
+                if (!linked.controller.signal.aborted && activeInnerToken === token) {
+                  failAll(err);
+                }
+              } finally {
+                linked.cleanup();
+                if (activeInnerToken === token) {
+                  activeInnerToken = null;
+                  innerCleanup = null;
+                  maybeClose();
+                }
+              }
+            })();
+          }
+
+          if (!controller.signal.aborted) {
+            outerDone = true;
+            maybeClose();
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            failAll(err);
+          }
+        }
+      })();
+
+      try {
+        yield* outputQueue.consume(signal);
+      } finally {
+        abortInner();
+        cleanup();
+        outputQueue.close();
+      }
+    });
+  }
+
+  /**
+   * Maps each upstream value to an inner Stream and runs all active inner Streams concurrently,
+   * interleaving their emissions until both upstream and all inner Streams complete.
+   */
+  mergeMap<R>(project: (value: T) => Stream<R>): Stream<R> {
+    const upstream = this._consume;
+
+    return new Stream<R>(async function* (signal?: AbortSignal): AsyncGenerator<R, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      const outputQueue = new AsyncQueue<R>();
+      const { controller, cleanup } = createLinkedAbort(signal);
+
+      let outerDone = false;
+      let activeInner = 0;
+      let failed = false;
+
+      const maybeClose = () => {
+        if (!failed && outerDone && activeInner === 0) {
+          outputQueue.close();
+        }
+      };
+
+      const failAll = (err: unknown) => {
+        if (failed) {
+          return;
+        }
+        failed = true;
+        controller.abort();
+        outputQueue.fail(err);
+      };
+
+      // Pull outer stream continuously and run each projected inner stream concurrently.
+      (async () => {
+        try {
+          for await (const value of upstream(controller.signal)) {
+            if (controller.signal.aborted) {
+              return;
+            }
+
+            const innerStream = project(value);
+            activeInner++;
+
+            (async () => {
+              try {
+                for await (const innerValue of innerStream._consume(controller.signal)) {
+                  if (controller.signal.aborted) {
+                    return;
+                  }
+                  outputQueue.enqueue(innerValue);
+                }
+              } catch (err) {
+                if (!controller.signal.aborted) {
+                  failAll(err);
+                }
+              } finally {
+                activeInner--;
+                maybeClose();
+              }
+            })();
+          }
+
+          if (!controller.signal.aborted) {
+            outerDone = true;
+            maybeClose();
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            failAll(err);
+          }
+        }
+      })();
+
+      try {
+        yield* outputQueue.consume(signal);
+      } finally {
+        cleanup();
+        outputQueue.close();
       }
     });
   }
