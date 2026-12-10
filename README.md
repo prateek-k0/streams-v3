@@ -5,7 +5,7 @@ RxJS-like reactive streams built with TypeScript async generators, async iterato
 ## Features
 
 - **Dual consumption (`Streamable<T>`):** Pull values with `for await...of` or push them with `subscribe(onValue, onError?, onComplete?)`.
-- **Hot multicast by default (`BroadcastQueue`):** `new Stream()` supports multiple concurrent subscribers/branches in O(1) without duplicating buffers, while `AsyncQueue` powers internal 1-to-1 operator pipes (`debounce`, `throttle`, `bufferTime`, `buffer`, `switchMap`, `mergeMap`).
+- **Hot multicast by default (`BroadcastQueue`):** `new Stream()`, ref-counted creators, and internal async operator pipes run on `BroadcastQueue` in O(1) without subscriber collections or duplicate buffers.
 - **Immediate cancellation:** Unsubscribing, calling `take()`, `takeWhile()`, or breaking out of `for await...of` aborts upstream waiting immediately without firing `onComplete`.
 - **Composable operators:** `map`, `filter`, `scan`, `tap`, `distinctUntilChanged`, `take`, `takeWhile`, `skip`, `skipWhile`, `bufferCount`, `bufferTime`, `buffer`, `merge`, `switchMap`, `mergeMap`, `share`, `debounce`, `throttle`, and `catchError`.
 
@@ -213,6 +213,7 @@ const custom$ = new Stream<number>(async function* () {
 ```text
 src/
 ├── Stream.ts                      # Core Stream<T> class and operators
+├── stream.types.ts                # Stream types, interfaces, and helper contracts
 ├── streamable.d.ts                # Streamable<T> push/pull contract
 ├── utils/
 │   ├── AsyncQueue.ts              # Single-consumer push-to-pull async FIFO queue

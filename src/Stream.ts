@@ -1,32 +1,16 @@
 import { Streamable } from "./streamable";
-import { AsyncQueue } from "./utils/AsyncQueue";
+import {
+  AddEventListenerOptionsLike,
+  BufferedPumpSetup,
+  EventListenerOptionsLike,
+  EventTargetLike,
+  MergedStreamValue,
+  MergeRaceEntry,
+  SharedBroadcastState,
+  SharedConnection,
+  StreamSource,
+} from "./stream.types";
 import { BroadcastQueue } from "./utils/BroadcastQueue";
-
-export type StreamSource<T> = (signal?: AbortSignal) => AsyncGenerator<T, void, void>;
-
-export interface EventListenerOptionsLike {
-  capture?: boolean;
-}
-
-export interface AddEventListenerOptionsLike extends EventListenerOptionsLike {
-  once?: boolean;
-  passive?: boolean;
-  signal?: AbortSignal;
-}
-
-/** Browser-compatible EventTarget contract (`window`, `document`, `HTMLElement`, `EventTarget`). */
-export interface EventTargetLike {
-  addEventListener(
-    type: string,
-    listener: (event: any) => void,
-    options?: boolean | AddEventListenerOptionsLike
-  ): void;
-  removeEventListener(
-    type: string,
-    listener: (event: any) => void,
-    options?: boolean | EventListenerOptionsLike
-  ): void;
-}
 
 /** Creates a child AbortController linked to `downstream` so either side can abort upstream. */
 function createLinkedAbort(downstream?: AbortSignal) {
@@ -45,25 +29,22 @@ function createLinkedAbort(downstream?: AbortSignal) {
 
 /**
  * Shared scaffold for operators that pull upstream continuously and push emissions into
- * an internal {@link AsyncQueue} buffer independently of downstream pull pace.
+ * an internal {@link BroadcastQueue} buffer independently of downstream pull pace.
  */
 function withBufferedPump<T, R = T>(
   upstream: StreamSource<T>,
-  setup: (
-    outputQueue: AsyncQueue<R>,
-    signal: AbortSignal
-  ) => {
-    onValue: (value: T) => void;
-    onComplete?: () => void;
-    onReset: () => void;
-  }
+  setup: BufferedPumpSetup<T, R>
 ): Stream<R> {
   return new Stream<R>(async function* (signal?: AbortSignal): AsyncGenerator<R, void, void> {
     if (signal?.aborted) {
       return;
     }
 
-    const outputQueue = new AsyncQueue<R>();
+    const outputQueue = new BroadcastQueue<R>();
+    // Must be called BEFORE `setup()` and the upstream pump start: BroadcastQueue is hot (no `_head`
+    // buffer), so `consume()` has to capture `_tail` synchronously first—otherwise any value enqueued
+    // synchronously during setup or initial upstream pulls would advance `_tail` and be dropped.
+    const iter = outputQueue.consume(signal);
     const { controller, cleanup } = createLinkedAbort(signal);
     const { onValue, onComplete, onReset } = setup(outputQueue, controller.signal);
 
@@ -88,7 +69,7 @@ function withBufferedPump<T, R = T>(
     })();
 
     try {
-      yield* outputQueue.consume(controller.signal);
+      yield* iter;
     } finally {
       onReset();
       cleanup();
@@ -105,13 +86,7 @@ function withBufferedPump<T, R = T>(
 function createSharedBroadcast<T>(
   start: (queue: BroadcastQueue<T>) => () => void
 ): Stream<T> {
-  interface SharedState {
-    queue: BroadcastQueue<T>;
-    teardown: () => void;
-    activeSubscribers: number;
-  }
-
-  let state: SharedState | null = null;
+  let state: SharedBroadcastState<T> | null = null;
 
   return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
     if (signal?.aborted) {
@@ -497,26 +472,21 @@ export class Stream<T> implements Streamable<T> {
   /** Merges values from this stream and any number of `others` as they arrive, completing when all complete. */
   merge<U extends readonly unknown[]>(
     ...others: { [K in keyof U]: Stream<U[K]> }
-  ): Stream<T | U[number]> {
-    type MergedStreamValue = T | U[number];
-    const upstreams: StreamSource<MergedStreamValue>[] = [
-      this._consume as StreamSource<MergedStreamValue>,
-      ...(others as readonly Stream<MergedStreamValue>[]).map((s) => s._consume),
+  ): Stream<MergedStreamValue<T, U>> {
+    const upstreams: StreamSource<MergedStreamValue<T, U>>[] = [
+      this._consume as StreamSource<MergedStreamValue<T, U>>,
+      ...(others as readonly Stream<MergedStreamValue<T, U>>[]).map((s) => s._consume),
     ];
 
-    return new Stream<MergedStreamValue>(async function* (
+    return new Stream<MergedStreamValue<T, U>>(async function* (
       signal?: AbortSignal
-    ): AsyncGenerator<MergedStreamValue, void, void> {
+    ): AsyncGenerator<MergedStreamValue<T, U>, void, void> {
       if (signal?.aborted) {
         return;
       }
 
-      type RaceEntry =
-        | { index: number; failed: false; result: IteratorResult<MergedStreamValue, void> }
-        | { index: number; failed: true; error: unknown };
-
       const { controller, cleanup } = createLinkedAbort(signal);
-      const streams: AsyncGenerator<MergedStreamValue, void, void>[] = [];
+      const streams: AsyncGenerator<MergedStreamValue<T, U>, void, void>[] = [];
 
       try {
         for (const upstream of upstreams) {
@@ -524,13 +494,15 @@ export class Stream<T> implements Streamable<T> {
         }
 
         const never = new Promise<never>(() => {});
-        const pull = (index: number): Promise<RaceEntry> =>
+        const pull = (index: number): Promise<MergeRaceEntry<MergedStreamValue<T, U>>> =>
           streams[index].next().then(
             (result) => ({ index, failed: false, result }),
             (error) => ({ index, failed: true, error })
           );
 
-        const pending: Promise<RaceEntry>[] = streams.map((_, index) => pull(index));
+        const pending: Promise<MergeRaceEntry<MergedStreamValue<T, U>>>[] = streams.map((_, index) =>
+          pull(index)
+        );
         let active = streams.length;
 
         while (active > 0) {
@@ -813,7 +785,11 @@ export class Stream<T> implements Streamable<T> {
         return;
       }
 
-      const outputQueue = new AsyncQueue<R>();
+      const outputQueue = new BroadcastQueue<R>();
+      // Must be called BEFORE starting the outer/inner pumps: BroadcastQueue is hot (no `_head`
+      // buffer), so `consume()` has to capture `_tail` synchronously first—otherwise any early
+      // `enqueue` / `close` before `yield*` starts would advance `_tail` and be missed.
+      const iter = outputQueue.consume(signal);
       const { controller, cleanup } = createLinkedAbort(signal);
 
       let outerDone = false;
@@ -892,7 +868,7 @@ export class Stream<T> implements Streamable<T> {
       })();
 
       try {
-        yield* outputQueue.consume(signal);
+        yield* iter;
       } finally {
         abortInner();
         cleanup();
@@ -913,7 +889,11 @@ export class Stream<T> implements Streamable<T> {
         return;
       }
 
-      const outputQueue = new AsyncQueue<R>();
+      const outputQueue = new BroadcastQueue<R>();
+      // Must be called BEFORE starting the outer/inner pumps: BroadcastQueue is hot (no `_head`
+      // buffer), so `consume()` has to capture `_tail` synchronously first—otherwise any early
+      // `enqueue` / `close` before `yield*` starts would advance `_tail` and be missed.
+      const iter = outputQueue.consume(signal);
       const { controller, cleanup } = createLinkedAbort(signal);
 
       let outerDone = false;
@@ -977,7 +957,7 @@ export class Stream<T> implements Streamable<T> {
       })();
 
       try {
-        yield* outputQueue.consume(signal);
+        yield* iter;
       } finally {
         cleanup();
         outputQueue.close();
@@ -992,13 +972,7 @@ export class Stream<T> implements Streamable<T> {
   share(): Stream<T> {
     const upstream = this._consume;
 
-    interface SharedConnection {
-      broadcast: BroadcastQueue<T>;
-      controller: AbortController;
-      activeSubscribers: number;
-    }
-
-    let connection: SharedConnection | null = null;
+    let connection: SharedConnection<T> | null = null;
 
     return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
       if (signal?.aborted) {
