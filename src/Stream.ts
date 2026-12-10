@@ -1,5 +1,6 @@
 import { Streamable } from "./streamable";
 import { AsyncQueue } from "./utils/AsyncQueue";
+import { BroadcastQueue } from "./utils/BroadcastQueue";
 
 export type StreamSource<T> = (signal?: AbortSignal) => AsyncGenerator<T, void, void>;
 
@@ -97,14 +98,86 @@ function withBufferedPump<T, R = T>(
 }
 
 /**
- * Push-to-pull reactive stream backed by {@link AsyncQueue} or a lazy async generator source.
- * Supports both pull consumption (`for await...of`) and push (`subscribe`).
+ * Creates a lazy, ref-counted multicast Stream backed directly by a single {@link BroadcastQueue}.
+ * Calls `start(queue)` when the first subscriber attaches and runs the returned teardown
+ * when the last subscriber disconnects.
+ */
+function createSharedBroadcast<T>(
+  start: (queue: BroadcastQueue<T>) => () => void
+): Stream<T> {
+  interface SharedState {
+    queue: BroadcastQueue<T>;
+    teardown: () => void;
+    activeSubscribers: number;
+  }
+
+  let state: SharedState | null = null;
+
+  return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+    if (signal?.aborted) {
+      return;
+    }
+
+    let shouldStart = false;
+    if (state === null || state.queue.isClosed) {
+      state = {
+        queue: new BroadcastQueue<T>(),
+        teardown: () => {},
+        activeSubscribers: 0,
+      };
+      shouldStart = true;
+    }
+
+    const current = state;
+    // Capture cursor synchronously before calling `start` so synchronous emissions aren't missed.
+    const iter = current.queue.consume(signal);
+    current.activeSubscribers++;
+
+    if (shouldStart) {
+      let tornDown = false;
+      try {
+        const rawTeardown = start(current.queue);
+        current.teardown = () => {
+          if (!tornDown) {
+            tornDown = true;
+            rawTeardown();
+          }
+        };
+      } catch (err) {
+        if (state === current) {
+          state = null;
+        }
+        current.activeSubscribers--;
+        void iter.return().catch(() => {});
+        current.queue.fail(err);
+        throw err;
+      }
+    }
+
+    try {
+      yield* iter;
+    } finally {
+      current.activeSubscribers--;
+      if (current.activeSubscribers === 0) {
+        if (state === current) {
+          state = null;
+        }
+        current.teardown();
+        current.queue.close();
+      }
+    }
+  });
+}
+
+/**
+ * Push-to-pull reactive stream backed by {@link BroadcastQueue} (default, hot multicast)
+ * or a lazy async generator source. Supports both pull consumption (`for await...of`) and push (`subscribe`).
  */
 export class Stream<T> implements Streamable<T> {
-  private readonly _queue: AsyncQueue<T> | null;
+  private readonly _queue: BroadcastQueue<T> | null;
   private readonly _consume: StreamSource<T>;
 
-  constructor(queueOrSource: AsyncQueue<T> | StreamSource<T> = new AsyncQueue<T>()) {
+  constructor(queueOrSource: BroadcastQueue<T> | StreamSource<T> = new BroadcastQueue<T>()) {
     if (typeof queueOrSource === "function") {
       this._queue = null;
       this._consume = queueOrSource;
@@ -115,20 +188,15 @@ export class Stream<T> implements Streamable<T> {
   }
 
   /**
-   * Creates a lazy Stream from any browser or standard `EventTarget` (`addEventListener` / `removeEventListener`).
-   * Attaches the listener when consumed and removes it automatically on cancel, completion, or `break`.
+   * Creates a lazy, ref-counted multicast Stream from any browser or standard `EventTarget`.
+   * Attaches a single listener when the first subscriber connects and removes it when the last disconnects.
    */
   static fromEvent<E = Event>(
     target: EventTargetLike,
     eventName: string,
     options?: boolean | AddEventListenerOptionsLike
   ): Stream<E> {
-    return new Stream<E>(async function* (signal?: AbortSignal): AsyncGenerator<E, void, void> {
-      if (signal?.aborted) {
-        return;
-      }
-
-      const queue = new AsyncQueue<E>();
+    return createSharedBroadcast<E>((queue) => {
       const listener = (event: E) => {
         queue.enqueue(event);
         if (typeof options === "object" && options !== null && options.once) {
@@ -136,61 +204,35 @@ export class Stream<T> implements Streamable<T> {
         }
       };
 
-      const onAbort = () => {
-        queue.close();
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
       target.addEventListener(eventName, listener, options);
-
-      try {
-        yield* queue.consume(signal);
-      } finally {
-        signal?.removeEventListener("abort", onAbort);
+      return () => {
         target.removeEventListener(eventName, listener, options);
-        queue.close();
-      }
+      };
     });
   }
 
   /**
-   * Creates an infinite Stream emitting sequential integers (0, 1, 2, ...) every `intervalMs`.
-   * Clears the interval timer automatically on cancellation, `take()`, or `break`.
+   * Creates a lazy, ref-counted multicast Stream emitting sequential integers (0, 1, 2, ...) every `intervalMs`.
+   * Starts a single interval timer when the first subscriber connects and clears it when the last disconnects.
    */
   static interval(intervalMs: number): Stream<number> {
     if (!Number.isFinite(intervalMs) || intervalMs < 0) {
       throw new RangeError("interval intervalMs must be a non-negative finite number.");
     }
 
-    return new Stream<number>(async function* (
-      signal?: AbortSignal
-    ): AsyncGenerator<number, void, void> {
-      if (signal?.aborted) {
-        return;
-      }
-
-      const queue = new AsyncQueue<number>();
+    return createSharedBroadcast<number>((queue) => {
       let count = 0;
       const intervalId = setInterval(() => {
         queue.enqueue(count++);
       }, intervalMs);
 
-      const onAbort = () => {
+      return () => {
         clearInterval(intervalId);
-        queue.close();
       };
-      signal?.addEventListener("abort", onAbort, { once: true });
-
-      try {
-        yield* queue.consume(signal);
-      } finally {
-        clearInterval(intervalId);
-        signal?.removeEventListener("abort", onAbort);
-        queue.close();
-      }
     });
   }
 
-  /** Creates a lazy Stream from any synchronous `Iterable` or `AsyncIterable` (including generators). */
+  /** Creates a lazy, multicast Stream from any synchronous `Iterable` or `AsyncIterable` (including generators). */
   static from<T>(source: Iterable<T> | AsyncIterable<T>): Stream<T> {
     return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
       if (signal?.aborted) {
@@ -208,19 +250,14 @@ export class Stream<T> implements Streamable<T> {
         }
         yield value;
       }
-    });
+    }).share();
   }
 
-  private _requireQueue(action: string): AsyncQueue<T> {
+  private _requireQueue(action: string): BroadcastQueue<T> {
     if (this._queue === null) {
       throw new Error(`Cannot call ${action}() on a derived or source-backed Stream.`);
     }
     return this._queue;
-  }
-
-  /** Number of buffered items waiting to be consumed (0 for derived streams). */
-  get size(): number {
-    return this._queue ? this._queue.size : 0;
   }
 
   /** True once {@link complete} or {@link error} has been called on a queue-backed stream. */
@@ -944,6 +981,81 @@ export class Stream<T> implements Streamable<T> {
       } finally {
         cleanup();
         outputQueue.close();
+      }
+    });
+  }
+
+  /**
+   * Multicasts upstream emissions to all active subscribers via a shared {@link BroadcastQueue}.
+   * Connects lazily on the first subscriber and tears down upstream when the last subscriber disconnects.
+   */
+  share(): Stream<T> {
+    const upstream = this._consume;
+
+    interface SharedConnection {
+      broadcast: BroadcastQueue<T>;
+      controller: AbortController;
+      activeSubscribers: number;
+    }
+
+    let connection: SharedConnection | null = null;
+
+    return new Stream<T>(async function* (signal?: AbortSignal): AsyncGenerator<T, void, void> {
+      if (signal?.aborted) {
+        return;
+      }
+
+      let startedPump = false;
+      if (connection === null) {
+        connection = {
+          broadcast: new BroadcastQueue<T>(),
+          controller: new AbortController(),
+          activeSubscribers: 0,
+        };
+        startedPump = true;
+      }
+
+      const conn = connection;
+      // Capture cursor synchronously before starting the upstream pump so the first subscriber
+      // receives pre-buffered items too.
+      const iter = conn.broadcast.consume(signal);
+      conn.activeSubscribers++;
+
+      if (startedPump) {
+        (async () => {
+          try {
+            for await (const value of upstream(conn.controller.signal)) {
+              if (conn.controller.signal.aborted) {
+                return;
+              }
+              conn.broadcast.enqueue(value);
+            }
+
+            if (!conn.controller.signal.aborted) {
+              conn.broadcast.close();
+            }
+          } catch (err) {
+            if (!conn.controller.signal.aborted) {
+              conn.broadcast.fail(err);
+            }
+          } finally {
+            if (connection === conn) {
+              connection = null;
+            }
+          }
+        })();
+      }
+
+      try {
+        yield* iter;
+      } finally {
+        conn.activeSubscribers--;
+        if (conn.activeSubscribers === 0) {
+          if (connection === conn) {
+            connection = null;
+          }
+          conn.controller.abort();
+        }
       }
     });
   }

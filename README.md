@@ -5,9 +5,9 @@ RxJS-like reactive streams built with TypeScript async generators, async iterato
 ## Features
 
 - **Dual consumption (`Streamable<T>`):** Pull values with `for await...of` or push them with `subscribe(onValue, onError?, onComplete?)`.
-- **Single-consumer `AsyncQueue`:** O(1) FIFO buffering backed by a doubly-linked list (`Queue<T>`), with synchronous single-consumer lock enforcement and `AbortSignal` support.
-- **Immediate cancellation:** Unsubscribing, calling `take()`, `takeWhile()`, or breaking out of `for await...of` aborts upstream waiting immediately without firing `onComplete` and leaves the source stream open for sequential consumers.
-- **Composable operators:** `map`, `filter`, `scan`, `tap`, `distinctUntilChanged`, `take`, `takeWhile`, `skip`, `skipWhile`, `bufferCount`, `bufferTime`, `buffer`, `merge`, `switchMap`, `mergeMap`, `debounce`, `throttle`, and `catchError`.
+- **Hot multicast by default (`BroadcastQueue`):** `new Stream()` supports multiple concurrent subscribers/branches in O(1) without duplicating buffers, while `AsyncQueue` powers internal 1-to-1 operator pipes (`debounce`, `throttle`, `bufferTime`, `buffer`, `switchMap`, `mergeMap`).
+- **Immediate cancellation:** Unsubscribing, calling `take()`, `takeWhile()`, or breaking out of `for await...of` aborts upstream waiting immediately without firing `onComplete`.
+- **Composable operators:** `map`, `filter`, `scan`, `tap`, `distinctUntilChanged`, `take`, `takeWhile`, `skip`, `skipWhile`, `bufferCount`, `bufferTime`, `buffer`, `merge`, `switchMap`, `mergeMap`, `share`, `debounce`, `throttle`, and `catchError`.
 
 ## Usage
 
@@ -36,10 +36,7 @@ source.push(4); // logs "value: 40", then "completed"
 You can also consume any `Stream<T>` directly with `for await...of`:
 
 ```ts
-const stream = new Stream<string>();
-stream.push("hello");
-stream.push("world");
-stream.complete();
+const stream = Stream.from(["hello", "world"]);
 
 for await (const item of stream) {
   console.log(item);
@@ -151,21 +148,45 @@ const resilient$ = primary$.catchError((err) => {
 primary$.error(new Error("network timeout")); // emits "cached-response" and completes
 ```
 
+### Multicasting & Branching (`BroadcastQueue`, `share`)
+
+```ts
+// Option 1: Direct hot multicast push stream (default new Stream())
+const bus$ = new Stream<string>();
+bus$.subscribe((msg) => console.log("sub-A:", msg));
+bus$.subscribe((msg) => console.log("sub-B:", msg));
+bus$.push("hello everyone");
+
+// Option 2: Creators (`fromEvent`, `interval`, `from`) are already multicast (ref-counted)
+const ticks$ = Stream.interval(100);
+const evens$ = ticks$.filter((n) => n % 2 === 0);
+const doubled$ = ticks$.map((n) => n * 2);
+
+const unsub1 = evens$.subscribe((n) => console.log("even:", n));
+const unsub2 = doubled$.subscribe((n) => console.log("doubled:", n));
+
+// Option 3: Explicitly share a custom cold StreamSource across subscribers
+const custom$ = new Stream<number>(async function* () {
+  yield 1;
+  yield 2;
+}).share();
+```
+
 ## API Overview (`Stream<T>`)
 
-- **Constructor:** `new Stream<T>(queueOrSource?)` — defaults to a new `AsyncQueue<T>`, or accepts a `StreamSource<T>` generator function `(signal?: AbortSignal) => AsyncGenerator<T, void, void>`.
+- **Constructor:** `new Stream<T>(queueOrSource?)` — defaults to a new `BroadcastQueue<T>` (hot multicast), or accepts an injected `BroadcastQueue<T>` or a `StreamSource<T>` generator function `(signal?: AbortSignal) => AsyncGenerator<T, void, void>`.
 - **Producer controls** *(queue-backed streams)*:
   - `push(value: T): boolean` — enqueues a value (`false` if already closed).
   - `complete(): void` — producer-side completion; drains buffered values before ending consumers.
-  - `error(err: unknown): void` — discards buffered values and terminates consumers with an `Error`.
-  - `size` / `isClosed` — inspect buffered count and terminal state.
+  - `error(err: unknown): void` — terminates consumers with an `Error`.
+  - `isClosed` — terminal state flag.
 - **Consumption:**
   - `[Symbol.asyncIterator](): AsyncGenerator<T, void, void>`
   - `subscribe(onValue, onError?, onComplete?): () => void`
-- **Creators:**
-  - `Stream.fromEvent<E = Event>(target, eventName, options?)` — lazy, browser-compatible `EventTarget` stream with automatic listener cleanup.
-  - `Stream.interval(intervalMs: number): Stream<number>` — infinite periodic counter stream (`0, 1, 2, ...`) with automatic timer cleanup.
-  - `Stream.from<T>(source: Iterable<T> | AsyncIterable<T>): Stream<T>` — creates a lazy `Stream` from arrays, sets, generators, or async iterables.
+- **Creators** *(ref-counted multicast via `share()`)*:
+  - `Stream.fromEvent<E = Event>(target, eventName, options?)` — lazy, browser-compatible `EventTarget` stream sharing one listener across active subscribers with automatic cleanup.
+  - `Stream.interval(intervalMs: number): Stream<number>` — infinite periodic counter stream (`0, 1, 2, ...`) sharing one timer across active subscribers with automatic cleanup.
+  - `Stream.from<T>(source: Iterable<T> | AsyncIterable<T>): Stream<T>` — creates a lazy multicast `Stream` from arrays, sets, generators, or async iterables.
 - **Operators:**
   - `map<R>(mapFn: (value: T) => R): Stream<R>`
   - `filter(predicate: (value: T) => boolean): Stream<T>`
@@ -182,6 +203,7 @@ primary$.error(new Error("network timeout")); // emits "cached-response" and com
   - `merge(...others): Stream<T | U[number]>` — merges emissions from multiple `Stream`s in arrival order until all complete.
   - `switchMap<R>(project: (value: T) => Stream<R>): Stream<R>` — maps each item to an inner `Stream`, aborting the previous inner `Stream` via `AbortController` when a new item arrives.
   - `mergeMap<R>(project: (value: T) => Stream<R>): Stream<R>` — maps each item to an inner `Stream` and merges all active inner `Stream`s concurrently.
+  - `share(): Stream<T>` — multicasts upstream to all active subscribers via a ref-counted `BroadcastQueue`, tearing down upstream when the last subscriber disconnects.
   - `debounce(delayMs: number): Stream<T>` — emits the latest value after `delayMs` of silence; flushes a pending value on completion and discards pending timers/items on cancel or error.
   - `throttle(delayMs: number): Stream<T>` — leading-edge throttle emitting immediately and ignoring values for `delayMs`.
   - `catchError(handler?): Stream<T | R>` — switches to a fallback stream on error (or re-throws if `handler` is omitted).
@@ -194,6 +216,7 @@ src/
 ├── streamable.d.ts                # Streamable<T> push/pull contract
 ├── utils/
 │   ├── AsyncQueue.ts              # Single-consumer push-to-pull async FIFO queue
+│   ├── BroadcastQueue.ts          # O(1) cursor-based multicast push-to-pull FIFO queue
 │   ├── MultiWaiterAsyncQueue.ts   # Competing-consumers async queue prototype
 │   ├── Queue.ts                   # O(1) FIFO doubly-linked list
 │   └── RemovableQueue.ts          # O(1) FIFO queue with O(1) arbitrary node removal

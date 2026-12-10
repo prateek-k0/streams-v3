@@ -1,5 +1,5 @@
 import { Stream } from "../Stream";
-import { AsyncQueue } from "../utils/AsyncQueue";
+import { BroadcastQueue } from "../utils/BroadcastQueue";
 
 const flushMicrotasks = async (turns = 15) => {
   for (let i = 0; i < turns; i++) {
@@ -16,31 +16,46 @@ async function collect<T>(stream: Stream<T>): Promise<T[]> {
 }
 
 describe("Stream", () => {
-  describe("constructor, size, isClosed, push, complete, error", () => {
-    it("supports default and injected AsyncQueue instances", async () => {
-      const queue = new AsyncQueue<number>();
-      queue.enqueue(10);
-      const fromQueue = new Stream(queue);
+  describe("constructor, isClosed, push, complete, error", () => {
+    it("defaults to hot BroadcastQueue and also supports injected BroadcastQueue instances", async () => {
+      const hotDefault = new Stream<number>();
+      expect(hotDefault.isClosed).toBe(false);
 
-      expect(fromQueue.size).toBe(1);
+      // Pushed before any subscriber attaches -> dropped (hot semantics)
+      expect(hotDefault.push(0)).toBe(true);
+
+      const c1 = collect(hotDefault);
+      const c2 = collect(hotDefault);
+      hotDefault.push(1);
+      hotDefault.push(2);
+      hotDefault.complete();
+      expect(hotDefault.isClosed).toBe(true);
+      expect(hotDefault.push(3)).toBe(false);
+
+      expect(await c1).toEqual([1, 2]);
+      expect(await c2).toEqual([1, 2]);
+
+      const queue = new BroadcastQueue<number>();
+      const fromQueue = new Stream(queue);
+      const qSub = collect(fromQueue);
+
       expect(fromQueue.isClosed).toBe(false);
+      expect(fromQueue.push(10)).toBe(true);
       expect(fromQueue.push(20)).toBe(true);
-      expect(fromQueue.size).toBe(2);
 
       fromQueue.complete();
       expect(fromQueue.isClosed).toBe(true);
       expect(fromQueue.push(30)).toBe(false);
 
-      expect(await collect(fromQueue)).toEqual([10, 20]);
+      expect(await qSub).toEqual([10, 20]);
     });
 
-    it("supports custom StreamSource functions and reports 0 size / false isClosed", async () => {
+    it("supports custom StreamSource functions and reports false isClosed", async () => {
       const source = new Stream<number>(async function* () {
         yield 1;
         yield 2;
       });
 
-      expect(source.size).toBe(0);
       expect(source.isClosed).toBe(false);
       expect(await collect(source)).toEqual([1, 2]);
     });
@@ -55,21 +70,23 @@ describe("Stream", () => {
       );
     });
 
-    it("discards buffered items and normalizes non-Error failures in error()", async () => {
+    it("normalizes non-Error failures in error()", async () => {
       const stream = new Stream<number>();
+      const collected = collect(stream);
       stream.push(1);
-      stream.push(2);
       stream.error("string-failure");
 
       expect(stream.isClosed).toBe(true);
-      expect(stream.size).toBe(0);
-      await expect(collect(stream)).rejects.toThrow("string-failure");
+      await expect(collected).rejects.toThrow("string-failure");
     });
   });
 
   describe("[Symbol.asyncIterator]", () => {
-    it("yields buffered and asynchronously pushed values until complete()", async () => {
+    it("yields pushed values until complete() and supports concurrent iterators by default", async () => {
       const stream = new Stream<string>();
+      const c1 = collect(stream);
+      const c2 = collect(stream);
+
       stream.push("a");
       stream.push("b");
 
@@ -78,37 +95,31 @@ describe("Stream", () => {
         stream.complete();
       });
 
-      expect(await collect(stream)).toEqual(["a", "b", "c"]);
+      expect(await c1).toEqual(["a", "b", "c"]);
+      expect(await c2).toEqual(["a", "b", "c"]);
     });
 
-    it("releases the consumer lock on early break so a later consumer can resume", async () => {
+    it("allows early break without affecting other subscribers or future values", async () => {
       const stream = new Stream<number>();
-      stream.push(1);
-      stream.push(2);
-      stream.push(3);
+      const fullRun = collect(stream);
 
       const firstBatch: number[] = [];
-      for await (const value of stream) {
-        firstBatch.push(value);
-        if (value === 2) break;
-      }
+      const breakRun = (async () => {
+        for await (const value of stream) {
+          firstBatch.push(value);
+          if (value === 2) break;
+        }
+      })();
+
+      stream.push(1);
+      stream.push(2);
+      await breakRun;
+
+      stream.push(3);
+      stream.complete();
 
       expect(firstBatch).toEqual([1, 2]);
-      stream.push(4);
-      stream.complete();
-      expect(await collect(stream)).toEqual([3, 4]);
-    });
-
-    it("throws synchronously when a second concurrent consumer attaches", () => {
-      const stream = new Stream<number>();
-      const iter = stream[Symbol.asyncIterator]();
-
-      expect(() => stream[Symbol.asyncIterator]()).toThrow(
-        "AsyncQueue is already subscribed, cannot consume again."
-      );
-
-      stream.complete();
-      return expect(iter.next()).resolves.toEqual({ value: undefined, done: true });
+      expect(await fullRun).toEqual([1, 2, 3]);
     });
   });
 
@@ -192,10 +203,11 @@ describe("Stream", () => {
       expect(values).toEqual([1, 2]);
       expect(completed).toBe(false);
       expect(stream.isClosed).toBe(false);
-      expect(stream.size).toBe(1);
 
+      const resumed = collect(stream);
+      stream.push(4);
       stream.complete();
-      expect(await collect(stream)).toEqual([3]);
+      expect(await resumed).toEqual([4]);
     });
   });
 
@@ -203,30 +215,33 @@ describe("Stream", () => {
     it("transforms values lazily and supports chaining", async () => {
       const source = new Stream<number>();
       const pipeline = source.map((n) => n * 10).map((n) => `#${n}`);
+      const collected = collect(pipeline);
 
       source.push(1);
       source.push(2);
       source.push(3);
       source.complete();
 
-      expect(await collect(pipeline)).toEqual(["#10", "#20", "#30"]);
+      expect(await collected).toEqual(["#10", "#20", "#30"]);
     });
 
-    it("propagates errors thrown inside mapFn and releases upstream lock", async () => {
+    it("propagates errors thrown inside mapFn and allows re-subscribing afterward", async () => {
       const source = new Stream<number>();
       const mapped = source.map((n) => {
         if (n < 0) throw new Error("negative");
         return n * 2;
       });
 
+      const run = collect(mapped);
       source.push(2);
       source.push(-1);
+
+      await expect(run).rejects.toThrow("negative");
+
+      const resumed = collect(source);
       source.push(5);
-
-      await expect(collect(mapped)).rejects.toThrow("negative");
-
       source.complete();
-      expect(await collect(source)).toEqual([5]);
+      expect(await resumed).toEqual([5]);
     });
 
     it("forwards unsubscribe abort upstream", async () => {
@@ -240,63 +255,71 @@ describe("Stream", () => {
       await flushMicrotasks();
 
       expect(values).toEqual([2]);
+      const resumed = collect(source);
       source.push(10);
       source.complete();
-      expect(await collect(source)).toEqual([10]);
+      expect(await resumed).toEqual([10]);
     });
   });
 
   describe("filter", () => {
     it("yields only values matching the boolean predicate", async () => {
       const source = new Stream<number>();
-      const evens = source.filter((n) => n % 2 === 0);
+      const evens = collect(source.filter((n) => n % 2 === 0));
 
       for (let i = 1; i <= 6; i++) source.push(i);
       source.complete();
 
-      expect(await collect(evens)).toEqual([2, 4, 6]);
+      expect(await evens).toEqual([2, 4, 6]);
     });
 
-    it("propagates predicate errors and releases upstream lock", async () => {
+    it("propagates predicate errors and leaves stream reusable", async () => {
       const source = new Stream<string>();
       const filtered = source.filter((s) => {
         if (s === "boom") throw new Error("forbidden");
         return s.length > 1;
       });
 
+      const run = collect(filtered);
       source.push("a");
       source.push("ok");
       source.push("boom");
+
+      await expect(run).rejects.toThrow("forbidden");
+
+      const resumed = collect(source);
       source.push("after");
-
-      await expect(collect(filtered)).rejects.toThrow("forbidden");
-
       source.complete();
-      expect(await collect(source)).toEqual(["after"]);
+      expect(await resumed).toEqual(["after"]);
     });
   });
 
   describe("take", () => {
-    it("emits up to count values, ends upstream via AbortController, and leaves remaining items", async () => {
+    it("emits up to count values and ends upstream via AbortController", async () => {
       const source = new Stream<number>();
+      const taken = collect(source.take(3));
       for (let i = 1; i <= 5; i++) source.push(i);
 
-      expect(await collect(source.take(3))).toEqual([1, 2, 3]);
+      expect(await taken).toEqual([1, 2, 3]);
       expect(source.isClosed).toBe(false);
-      expect(source.size).toBe(2);
 
+      const resumed = collect(source);
+      source.push(6);
       source.complete();
-      expect(await collect(source)).toEqual([4, 5]);
+      expect(await resumed).toEqual([6]);
     });
 
     it("completes immediately without consuming when count <= 0 or NaN", async () => {
-      const source = new Stream<number>();
-      source.push(1);
+      let pulled = 0;
+      const source = new Stream<number>(async function* () {
+        pulled++;
+        yield 1;
+      });
 
       expect(await collect(source.take(0))).toEqual([]);
       expect(await collect(source.take(-2))).toEqual([]);
       expect(await collect(source.take(Number.NaN))).toEqual([]);
-      expect(source.size).toBe(1);
+      expect(pulled).toBe(0);
     });
 
     it("fires onComplete in subscribe when count is reached", async () => {
@@ -324,24 +347,27 @@ describe("Stream", () => {
 
     it("completes normally if upstream closes before count is reached", async () => {
       const source = new Stream<number>();
+      const taken = collect(source.take(5));
       source.push(1);
       source.complete();
 
-      expect(await collect(source.take(5))).toEqual([1]);
+      expect(await taken).toEqual([1]);
     });
   });
 
   describe("takeWhile", () => {
     it("yields values while predicate returns true and stops when predicate returns false", async () => {
       const source = new Stream<number>();
+      const taken = collect(source.takeWhile((n) => n < 4));
       for (let i = 1; i <= 5; i++) source.push(i);
 
-      expect(await collect(source.takeWhile((n) => n < 4))).toEqual([1, 2, 3]);
+      expect(await taken).toEqual([1, 2, 3]);
       expect(source.isClosed).toBe(false);
-      expect(source.size).toBe(1);
 
+      const resumed = collect(source);
+      source.push(6);
       source.complete();
-      expect(await collect(source)).toEqual([5]);
+      expect(await resumed).toEqual([6]);
     });
 
     it("fires onComplete when predicate turns false and propagates predicate errors", async () => {
@@ -364,62 +390,53 @@ describe("Stream", () => {
         source.push("a");
         source.push("b");
         source.push("STOP");
-        source.push("after");
       });
 
       expect(values).toEqual(["a", "b"]);
       expect(completed).toBe(true);
 
-      await expect(
-        collect(
-          source.takeWhile((v) => {
-            if (v === "after") throw new Error("pred-err");
-            return true;
-          })
-        )
-      ).rejects.toThrow("pred-err");
+      const errRun = collect(
+        source.takeWhile((v) => {
+          if (v === "after") throw new Error("pred-err");
+          return true;
+        })
+      );
+      source.push("after");
+      await expect(errRun).rejects.toThrow("pred-err");
     });
   });
 
   describe("skip", () => {
     it("skips the first count items and emits all remaining items", async () => {
       const source = new Stream<number>();
+      const skipped = collect(source.skip(2));
       for (let i = 1; i <= 5; i++) source.push(i);
       source.complete();
 
-      expect(await collect(source.skip(2))).toEqual([3, 4, 5]);
+      expect(await skipped).toEqual([3, 4, 5]);
     });
 
     it("emits all items when count <= 0 or NaN and isolates skip counter per consumer", async () => {
-      const all = new Stream<number>();
-      all.push(1);
-      all.push(2);
-      all.complete();
-
-      expect(await collect(all.skip(0))).toEqual([1, 2]);
-
-      const neg = new Stream<number>();
-      neg.push(1);
-      neg.complete();
-      expect(await collect(neg.skip(-3))).toEqual([1]);
-
-      const nanStream = new Stream<number>();
-      nanStream.push(1);
-      nanStream.complete();
-      expect(await collect(nanStream.skip(Number.NaN))).toEqual([1]);
+      expect(await collect(Stream.from([1, 2]).skip(0))).toEqual([1, 2]);
+      expect(await collect(Stream.from([1]).skip(-3))).toEqual([1]);
+      expect(await collect(Stream.from([1]).skip(Number.NaN))).toEqual([1]);
 
       const reusable = new Stream<number>();
       const skipped = reusable.skip(1);
+      const firstRun = (async () => {
+        for await (const val of skipped) {
+          if (val === 20) break;
+        }
+      })();
       reusable.push(10);
       reusable.push(20);
-      for await (const val of skipped) {
-        if (val === 20) break;
-      }
+      await firstRun;
 
+      const secondRun = collect(skipped);
       reusable.push(30);
       reusable.push(40);
       reusable.complete();
-      expect(await collect(skipped)).toEqual([40]);
+      expect(await secondRun).toEqual([40]);
     });
   });
 
@@ -432,19 +449,21 @@ describe("Stream", () => {
         return n < 3;
       });
 
+      const collected = collect(stream);
       for (const n of [1, 2, 3, 1, 2]) source.push(n);
       source.complete();
 
-      expect(await collect(stream)).toEqual([3, 1, 2]);
+      expect(await collected).toEqual([3, 1, 2]);
       expect(calls).toEqual([1, 2, 3]);
     });
 
     it("emits nothing if all items match predicate and propagates predicate errors", async () => {
       const allSkipped = new Stream<number>();
+      const emptyRun = collect(allSkipped.skipWhile(() => true));
       allSkipped.push(1);
       allSkipped.push(2);
       allSkipped.complete();
-      expect(await collect(allSkipped.skipWhile(() => true))).toEqual([]);
+      expect(await emptyRun).toEqual([]);
 
       const failing = new Stream<number>();
       const stream = failing.skipWhile((n) => {
@@ -452,25 +471,28 @@ describe("Stream", () => {
         return true;
       });
 
+      const errRun = collect(stream);
       failing.push(1);
       failing.push(2);
+
+      await expect(errRun).rejects.toThrow("skip-err");
+
+      const resumed = collect(failing);
       failing.push(3);
-
-      await expect(collect(stream)).rejects.toThrow("skip-err");
-
       failing.complete();
-      expect(await collect(failing)).toEqual([3]);
+      expect(await resumed).toEqual([3]);
     });
   });
 
   describe("merge", () => {
     it("merges 0 streams as an identity pass-through", async () => {
       const source = new Stream<number>();
+      const merged = collect(source.merge());
       source.push(1);
       source.push(2);
       source.complete();
 
-      expect(await collect(source.merge())).toEqual([1, 2]);
+      expect(await merged).toEqual([1, 2]);
     });
 
     it("merges multiple heterogeneous streams in arrival order and completes when all complete", async () => {
@@ -509,15 +531,17 @@ describe("Stream", () => {
 
       expect(await takenPromise).toEqual(["a1", "b1"]);
 
+      const afterA = collect(a);
+      const afterB = collect(b);
       a.push("a2");
       b.push("b2");
       a.complete();
       b.complete();
-      expect(await collect(a)).toEqual(["a2"]);
-      expect(await collect(b)).toEqual(["b2"]);
+      expect(await afterA).toEqual(["a2"]);
+      expect(await afterB).toEqual(["b2"]);
     });
 
-    it("propagates an error from any merged stream and unlocks sibling streams", async () => {
+    it("propagates an error from any merged stream and keeps sibling streams usable", async () => {
       const a = new Stream<string>();
       const b = new Stream<string>();
 
@@ -527,9 +551,10 @@ describe("Stream", () => {
 
       await expect(mergePromise).rejects.toThrow("branch-b-failed");
 
+      const afterA = collect(a);
       a.push("still-usable");
       a.complete();
-      expect(await collect(a)).toEqual(["still-usable"]);
+      expect(await afterA).toEqual(["still-usable"]);
     });
   });
 
@@ -697,13 +722,10 @@ describe("Stream", () => {
   describe("catchError", () => {
     it("switches to a fallback stream when upstream fails", async () => {
       const primary = new Stream<number>();
-      const fallback = new Stream<string>();
 
-      const recovered: Stream<number | string> = primary.catchError((err) => {
-        fallback.push(`recovered:${err.message}`);
-        fallback.complete();
-        return fallback;
-      });
+      const recovered: Stream<number | string> = primary.catchError((err) =>
+        Stream.from([`recovered:${err.message}`])
+      );
 
       const collected = collect(recovered);
       await flushMicrotasks();
@@ -735,21 +757,20 @@ describe("Stream", () => {
       await expect(undefinedRun).rejects.toThrow("explicit-undefined");
     });
 
-    it("supports retrying an open source via caught on operator errors", async () => {
-      const source = new Stream<number>();
-      const safe = source
-        .map((n) => {
-          if (n === 2) throw new Error("skip-two");
-          return n * 10;
-        })
-        .catchError((_err, caught) => caught);
+    it("supports retrying a flaky lazy source via caught", async () => {
+      let attempts = 0;
+      const flaky = new Stream<number>(async function* () {
+        attempts++;
+        yield 10;
+        if (attempts === 1) {
+          throw new Error("transient");
+        }
+        yield 20;
+      });
+      const safe = flaky.catchError((_err, caught) => caught);
 
-      source.push(1);
-      source.push(2);
-      source.push(3);
-      source.complete();
-
-      expect(await collect(safe)).toEqual([10, 30]);
+      expect(await collect(safe)).toEqual([10, 10, 20]);
+      expect(attempts).toBe(2);
     });
 
     it("propagates errors thrown by handler or fallback and forwards unsubscribe to fallback", async () => {
@@ -777,63 +798,67 @@ describe("Stream", () => {
       unsub();
       await flushMicrotasks();
 
+      const resumed = collect(backup);
       backup.push("b2");
       backup.complete();
       expect(values).toEqual(["b1"]);
-      expect(await collect(backup)).toEqual(["b2"]);
+      expect(await resumed).toEqual(["b2"]);
     });
   });
 
   describe("scan", () => {
     it("emits running accumulated values per inbound item with a seed", async () => {
       const source = new Stream<number>();
-      const runningLabels = source.scan((acc, n) => `${acc}->${n}`, "start");
+      const runningLabels = collect(source.scan((acc, n) => `${acc}->${n}`, "start"));
 
       source.push(1);
       source.push(2);
       source.push(3);
       source.complete();
 
-      expect(await collect(runningLabels)).toEqual(["start->1", "start->1->2", "start->1->2->3"]);
+      expect(await runningLabels).toEqual(["start->1", "start->1->2", "start->1->2->3"]);
     });
 
     it("uses the first item as seed when seed is omitted, and respects explicit undefined seed", async () => {
       const unseeded = new Stream<number>();
+      const sumRun = collect(unseeded.scan((acc, n) => acc + n));
       unseeded.push(10);
       unseeded.push(5);
       unseeded.push(2);
       unseeded.complete();
 
-      expect(await collect(unseeded.scan((acc, n) => acc + n))).toEqual([10, 15, 17]);
+      expect(await sumRun).toEqual([10, 15, 17]);
 
       const explicitUndefined = new Stream<string>();
+      const seenAcc: Array<string | undefined> = [];
+      const scanned = collect(
+        explicitUndefined.scan<string | undefined>((acc, v) => {
+          seenAcc.push(acc);
+          return v;
+        }, undefined)
+      );
       explicitUndefined.push("a");
       explicitUndefined.push("b");
       explicitUndefined.complete();
 
-      const seenAcc: Array<string | undefined> = [];
-      const scanned = explicitUndefined.scan<string | undefined>((acc, v) => {
-        seenAcc.push(acc);
-        return v;
-      }, undefined);
-
-      expect(await collect(scanned)).toEqual(["a", "b"]);
+      expect(await scanned).toEqual(["a", "b"]);
       expect(seenAcc).toEqual([undefined, "a"]);
     });
 
     it("emits nothing on an empty stream and works cleanly with take() on unbounded streams", async () => {
       const empty = new Stream<number>();
+      const emptyRun = collect(empty.scan((acc, n) => acc + n, 0));
       empty.complete();
-      expect(await collect(empty.scan((acc, n) => acc + n, 0))).toEqual([]);
+      expect(await emptyRun).toEqual([]);
 
       const infinite = new Stream<number>();
+      const taken = collect(infinite.scan((acc, n) => acc + n, 0).take(3));
       infinite.push(1);
       infinite.push(2);
       infinite.push(3);
       infinite.push(4);
 
-      expect(await collect(infinite.scan((acc, n) => acc + n, 0).take(3))).toEqual([1, 3, 6]);
-      expect(infinite.size).toBe(1);
+      expect(await taken).toEqual([1, 3, 6]);
     });
 
     it("isolates accumulator state per consumption and propagates reducer errors", async () => {
@@ -843,20 +868,25 @@ describe("Stream", () => {
         return acc + n;
       }, 0);
 
+      const firstRun = (async () => {
+        for await (const val of totals) {
+          if (val === 5) break;
+        }
+      })();
       source.push(2);
       source.push(3);
-      for await (const val of totals) {
-        if (val === 5) break;
-      }
+      await firstRun;
 
       // Second sequential consumer starts fresh from seed 0
+      const secondRun = collect(totals);
       source.push(4);
       source.push(-1);
-      await expect(collect(totals)).rejects.toThrow("negative-scan");
+      await expect(secondRun).rejects.toThrow("negative-scan");
 
+      const resumed = collect(source);
       source.push(7);
       source.complete();
-      expect(await collect(source)).toEqual([7]);
+      expect(await resumed).toEqual([7]);
     });
   });
 
@@ -865,36 +895,40 @@ describe("Stream", () => {
       const source = new Stream<number>();
       const seen: number[] = [];
 
-      const pipeline = source.tap((v) => seen.push(v)).map((v) => v * 2);
+      const pipeline = collect(source.tap((v) => seen.push(v)).map((v) => v * 2));
       source.push(1);
       source.push(2);
       source.push(3);
       source.complete();
 
-      expect(await collect(pipeline)).toEqual([2, 4, 6]);
+      expect(await pipeline).toEqual([2, 4, 6]);
       expect(seen).toEqual([1, 2, 3]);
     });
 
-    it("propagates callback errors and releases upstream lock", async () => {
+    it("propagates callback errors and leaves stream reusable", async () => {
       const source = new Stream<number>();
-      const tapped = source.tap((v) => {
-        if (v === 2) throw new Error("tap-failed");
-      });
+      const tapped = collect(
+        source.tap((v) => {
+          if (v === 2) throw new Error("tap-failed");
+        })
+      );
 
       source.push(1);
       source.push(2);
+
+      await expect(tapped).rejects.toThrow("tap-failed");
+
+      const resumed = collect(source);
       source.push(3);
-
-      await expect(collect(tapped)).rejects.toThrow("tap-failed");
-
       source.complete();
-      expect(await collect(source)).toEqual([3]);
+      expect(await resumed).toEqual([3]);
     });
   });
 
   describe("distinctUntilChanged", () => {
     it("drops consecutive duplicates using default === equality and preserves undefined as first value", async () => {
       const source = new Stream<number | undefined>();
+      const distinct = collect(source.distinctUntilChanged());
       source.push(undefined);
       source.push(undefined);
       source.push(1);
@@ -903,25 +937,28 @@ describe("Stream", () => {
       source.push(1);
       source.complete();
 
-      expect(await collect(source.distinctUntilChanged())).toEqual([undefined, 1, 2, 1]);
+      expect(await distinct).toEqual([undefined, 1, 2, 1]);
     });
 
     it("supports custom comparator and isolates state per consumption", async () => {
       const source = new Stream<{ id: number; name: string }>();
       const distinct = source.distinctUntilChanged((a, b) => a.id === b.id);
 
+      const firstRun = (async () => {
+        for await (const item of distinct) {
+          if (item.id === 2) break;
+        }
+      })();
       source.push({ id: 1, name: "a" });
       source.push({ id: 1, name: "b" });
       source.push({ id: 2, name: "c" });
-
-      for await (const item of distinct) {
-        if (item.id === 2) break;
-      }
+      await firstRun;
 
       // Second consumer starts fresh, so { id: 2 } is emitted again
+      const secondRun = collect(distinct);
       source.push({ id: 2, name: "d" });
       source.complete();
-      expect(await collect(distinct)).toEqual([{ id: 2, name: "d" }]);
+      expect(await secondRun).toEqual([{ id: 2, name: "d" }]);
     });
   });
 
@@ -932,24 +969,28 @@ describe("Stream", () => {
       expect(() => source.bufferCount(-1)).toThrow(RangeError);
       expect(() => source.bufferCount(1.5)).toThrow(RangeError);
 
+      const batches = collect(source.bufferCount(2));
       for (let i = 1; i <= 5; i++) source.push(i);
       source.complete();
 
-      expect(await collect(source.bufferCount(2))).toEqual([[1, 2], [3, 4], [5]]);
+      expect(await batches).toEqual([[1, 2], [3, 4], [5]]);
     });
 
     it("works on unbounded streams with take() and discards partial buffer on early cancel", async () => {
       const source = new Stream<number>();
+      const taken = collect(source.bufferCount(2).take(2));
       for (let i = 1; i <= 5; i++) source.push(i);
 
-      expect(await collect(source.bufferCount(2).take(2))).toEqual([
+      expect(await taken).toEqual([
         [1, 2],
         [3, 4],
       ]);
 
-      // Only item 5 remained in source (not flushed as partial batch on abort)
+      // Partial item 5 was discarded on cancel; source still emits subsequent items
+      const resumed = collect(source);
+      source.push(6);
       source.complete();
-      expect(await collect(source)).toEqual([5]);
+      expect(await resumed).toEqual([6]);
     });
   });
 
@@ -1055,9 +1096,10 @@ describe("Stream", () => {
       expect(await collected).toEqual([[1, 2], [], [3]]);
 
       // Notifier lock was released when source completed
+      const afterNotifier = collect(notifier);
       notifier.push("after-source-complete");
       notifier.complete();
-      expect(await collect(notifier)).toEqual(["after-source-complete"]);
+      expect(await afterNotifier).toEqual(["after-source-complete"]);
     });
 
     it("continues buffering and flushes trailing items if notifier completes before source", async () => {
@@ -1106,9 +1148,10 @@ describe("Stream", () => {
       notifier.error(new Error("notifier-failed"));
       await expect(errRun).rejects.toThrow("notifier-failed");
 
+      const afterSource = collect(source);
       source.push(3);
       source.complete();
-      expect(await collect(source)).toEqual([3]);
+      expect(await afterSource).toEqual([3]);
     });
 
     it("flushes immediately when optional maxSize is reached and validates maxSize", async () => {
@@ -1231,6 +1274,40 @@ describe("Stream", () => {
       expect(batches).toEqual([[1, 2], [3]]);
       expect(removeSpy).toHaveBeenCalledTimes(1);
     });
+
+    it("multicasts events across multiple subscribers with a single EventTarget listener", async () => {
+      const target = new EventTarget();
+      const addSpy = jest.spyOn(target, "addEventListener");
+      const removeSpy = jest.spyOn(target, "removeEventListener");
+
+      const events = Stream.fromEvent<CustomEvent<number>>(target, "tick");
+      const a: number[] = [];
+      const b: number[] = [];
+
+      const unsubA = events.subscribe((e) => a.push(e.detail));
+      const unsubB = events.subscribe((e) => b.push(e.detail));
+      await flushMicrotasks();
+
+      expect(addSpy).toHaveBeenCalledTimes(1);
+
+      target.dispatchEvent(new CustomEvent("tick", { detail: 1 }));
+      await flushMicrotasks();
+      expect(a).toEqual([1]);
+      expect(b).toEqual([1]);
+
+      unsubA();
+      await flushMicrotasks();
+      expect(removeSpy).not.toHaveBeenCalled();
+
+      target.dispatchEvent(new CustomEvent("tick", { detail: 2 }));
+      await flushMicrotasks();
+      expect(a).toEqual([1]);
+      expect(b).toEqual([1, 2]);
+
+      unsubB();
+      await flushMicrotasks();
+      expect(removeSpy).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("Stream.interval", () => {
@@ -1291,6 +1368,34 @@ describe("Stream", () => {
       await jest.advanceTimersByTimeAsync(100);
       expect(values).toEqual([0, 1]);
     });
+
+    it("multicasts a single shared timer across multiple subscribers until the last leaves", async () => {
+      const ticks = Stream.interval(20);
+      const a: number[] = [];
+      const b: number[] = [];
+
+      const unsubA = ticks.subscribe((v) => a.push(v));
+      await jest.advanceTimersByTimeAsync(20); // tick 0 -> a gets [0]
+      await flushMicrotasks();
+
+      const unsubB = ticks.subscribe((v) => b.push(v));
+      await jest.advanceTimersByTimeAsync(20); // tick 1 -> both get 1
+      await flushMicrotasks();
+
+      expect(jest.getTimerCount()).toBe(1);
+      expect(a).toEqual([0, 1]);
+      expect(b).toEqual([1]);
+
+      unsubA();
+      await jest.advanceTimersByTimeAsync(20); // tick 2 -> b still active
+      await flushMicrotasks();
+      expect(b).toEqual([1, 2]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      unsubB();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 
   describe("Stream.from", () => {
@@ -1311,7 +1416,26 @@ describe("Stream", () => {
       }
 
       expect(await collect(Stream.from(naturals()).take(4))).toEqual([0, 1, 2, 3]);
+      await flushMicrotasks();
       expect(cleanedUp).toBe(true);
+    });
+
+    it("multicasts a single iterable pass across concurrent subscribers", async () => {
+      let iterations = 0;
+      function* seq() {
+        iterations++;
+        yield 1;
+        yield 2;
+        yield 3;
+      }
+
+      const shared = Stream.from(seq());
+      const c1 = collect(shared);
+      const c2 = collect(shared);
+
+      expect(await c1).toEqual([1, 2, 3]);
+      expect(await c2).toEqual([1, 2, 3]);
+      expect(iterations).toBe(1);
     });
 
     it("creates streams from async generators and forwards abort when wrapping another Stream", async () => {
@@ -1334,9 +1458,10 @@ describe("Stream", () => {
       await flushMicrotasks();
 
       expect(seen).toEqual([1]);
+      const after = collect(inner);
       inner.push(2);
       inner.complete();
-      expect(await collect(inner)).toEqual([2]);
+      expect(await after).toEqual([2]);
     });
   });
 
@@ -1412,9 +1537,10 @@ describe("Stream", () => {
       expect(jest.getTimerCount()).toBe(0);
 
       // Outer is unlocked and reusable after unsubscribe
+      const afterUnsub = collect(outer);
       outer.push("Y");
       outer.complete();
-      expect(await collect(outer)).toEqual(["Y"]);
+      expect(await afterUnsub).toEqual(["Y"]);
     });
 
     it("propagates errors from project(), inner stream, and outer stream while cleaning up", async () => {
@@ -1440,10 +1566,11 @@ describe("Stream", () => {
       innerFail.error(new Error("inner-boom"));
       await expect(innerErr).rejects.toThrow("inner-boom");
 
-      // Outer stream was unlocked when inner failed
+      // Outer stream was still reusable when inner failed
+      const afterInnerErr = collect(outer2);
       outer2.push("after-inner-err");
       outer2.complete();
-      expect(await collect(outer2)).toEqual(["after-inner-err"]);
+      expect(await afterInnerErr).toEqual(["after-inner-err"]);
 
       const outer3 = new Stream<string>();
       const outerErr = collect(outer3.switchMap(() => Stream.interval(20)));
@@ -1529,9 +1656,10 @@ describe("Stream", () => {
       await flushMicrotasks();
       expect(jest.getTimerCount()).toBe(0);
 
+      const afterUnsub = collect(outer);
       outer.push("C");
       outer.complete();
-      expect(await collect(outer)).toEqual(["C"]);
+      expect(await afterUnsub).toEqual(["C"]);
     });
 
     it("propagates errors from project(), inner stream, or outer stream and aborts sibling timers", async () => {
@@ -1566,9 +1694,165 @@ describe("Stream", () => {
       await expect(innerErr).rejects.toThrow("inner-merge-boom");
       expect(jest.getTimerCount()).toBe(0);
 
+      const afterOuter = collect(outer2);
       outer2.push("after-err");
       outer2.complete();
-      expect(await collect(outer2)).toEqual(["after-err"]);
+      expect(await afterOuter).toEqual(["after-err"]);
+    });
+  });
+
+  describe("BroadcastQueue integration & share", () => {
+    beforeEach(() => {
+      jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it("supports direct hot multicasting via new Stream(new BroadcastQueue())", async () => {
+      const subject = new Stream(new BroadcastQueue<number>());
+      expect(subject.isClosed).toBe(false);
+
+      // Pushed before subscribers attach -> not delivered (hot)
+      subject.push(0);
+
+      const branchA: number[] = [];
+      const branchB: number[] = [];
+      let completedA = false;
+      let completedB = false;
+
+      const doneA = new Promise<void>((resolve) => {
+        subject.map((n) => n * 10).subscribe(
+          (v) => branchA.push(v),
+          undefined,
+          () => {
+            completedA = true;
+            resolve();
+          }
+        );
+      });
+
+      const doneB = new Promise<void>((resolve) => {
+        subject.filter((n) => n % 2 === 1).subscribe(
+          (v) => branchB.push(v),
+          undefined,
+          () => {
+            completedB = true;
+            resolve();
+          }
+        );
+      });
+
+      subject.push(1);
+      subject.push(2);
+      subject.push(3);
+      subject.complete();
+
+      await Promise.all([doneA, doneB]);
+      expect(subject.isClosed).toBe(true);
+      expect(branchA).toEqual([10, 20, 30]);
+      expect(branchB).toEqual([1, 3]);
+      expect(completedA).toBe(true);
+      expect(completedB).toBe(true);
+    });
+
+    it("shares one upstream execution across multiple subscribers and tears down when refCount hits 0", async () => {
+      let ticksProduced = 0;
+      const shared = Stream.interval(20)
+        .tap(() => {
+          ticksProduced++;
+        })
+        .share();
+
+      const sub1Values: number[] = [];
+      const sub2Values: number[] = [];
+
+      const unsub1 = shared.subscribe((v) => sub1Values.push(v));
+      const unsub2 = shared.subscribe((v) => sub2Values.push(v));
+
+      await jest.advanceTimersByTimeAsync(45); // ticks 0 and 1
+      await flushMicrotasks();
+
+      expect(ticksProduced).toBe(2); // single shared interval, not 4
+      expect(sub1Values).toEqual([0, 1]);
+      expect(sub2Values).toEqual([0, 1]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // First subscriber leaves; upstream stays alive for sub2
+      unsub1();
+      await jest.advanceTimersByTimeAsync(20); // tick 2
+      await flushMicrotasks();
+
+      expect(sub1Values).toEqual([0, 1]);
+      expect(sub2Values).toEqual([0, 1, 2]);
+      expect(jest.getTimerCount()).toBe(1);
+
+      // Last subscriber leaves; upstream interval is torn down
+      unsub2();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+
+      // New subscriber after refCount dropped to 0 reconnects cleanly
+      const sub3Values: number[] = [];
+      const unsub3 = shared.subscribe((v) => sub3Values.push(v));
+      await jest.advanceTimersByTimeAsync(20);
+      await flushMicrotasks();
+      expect(sub3Values).toEqual([0]);
+
+      unsub3();
+      await flushMicrotasks();
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("broadcasts upstream errors to all active subscribers and unlocks upstream for reconnection", async () => {
+      const source = new Stream<number>();
+      const shared = source.share();
+
+      let err1: Error | undefined;
+      let err2: Error | undefined;
+
+      const done1 = new Promise<void>((resolve) => {
+        shared.subscribe(
+          () => {},
+          (e) => {
+            err1 = e;
+            resolve();
+          }
+        );
+      });
+      const done2 = new Promise<void>((resolve) => {
+        shared.subscribe(
+          () => {},
+          (e) => {
+            err2 = e;
+            resolve();
+          }
+        );
+      });
+
+      await flushMicrotasks();
+      source.error(new Error("shared-boom"));
+      await Promise.all([done1, done2]);
+
+      expect(err1?.message).toBe("shared-boom");
+      expect(err2?.message).toBe("shared-boom");
+
+      // Can branch a cold StreamSource across two derived pipelines with one upstream execution
+      let starts = 0;
+      const coldSource = new Stream<number>(async function* () {
+        starts++;
+        yield 1;
+        yield 2;
+        yield 3;
+      });
+      const branched = coldSource.share();
+      const evens = collect(branched.filter((n) => n % 2 === 0));
+      const doubled = collect(branched.map((n) => n * 2));
+
+      expect(await evens).toEqual([2]);
+      expect(await doubled).toEqual([2, 4, 6]);
+      expect(starts).toBe(1);
     });
   });
 });
