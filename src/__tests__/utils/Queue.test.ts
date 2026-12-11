@@ -1,4 +1,4 @@
-import { Queue } from "../../utils/Queue";
+import { Queue } from "../../deprecated/Queue";
 
 describe("Queue", () => {
   it("tracks size and isEmpty across enqueue, peek, dequeue, and clear", () => {

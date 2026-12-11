@@ -1,4 +1,4 @@
-import { MultiWaiterAsyncQueue } from "../../utils/MultiWaiterAsyncQueue";
+import { MultiWaiterAsyncQueue } from "../../deprecated/MultiWaiterAsyncQueue";
 
 describe("MultiWaiterAsyncQueue", () => {
   it("reports size, waiterCount, isEmpty, and isClosed and delivers FIFO to competing consumers", async () => {

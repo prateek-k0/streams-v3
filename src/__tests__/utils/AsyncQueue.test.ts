@@ -1,4 +1,4 @@
-import { AsyncQueue } from "../../utils/AsyncQueue";
+import { AsyncQueue } from "../../deprecated/AsyncQueue";
 
 describe("AsyncQueue", () => {
   it("reports size, isEmpty, isLocked, and isClosed across enqueue, close, and [Symbol.asyncIterator]", async () => {

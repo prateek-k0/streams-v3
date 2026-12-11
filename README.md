@@ -216,8 +216,9 @@ src/
 ├── stream.types.ts                # Stream types, interfaces, and helper contracts
 ├── streamable.d.ts                # Streamable<T> push/pull contract
 ├── utils/
+│   └── BroadcastQueue.ts          # O(1) cursor-based multicast push-to-pull FIFO queue
+├── deprecated/
 │   ├── AsyncQueue.ts              # Single-consumer push-to-pull async FIFO queue
-│   ├── BroadcastQueue.ts          # O(1) cursor-based multicast push-to-pull FIFO queue
 │   ├── MultiWaiterAsyncQueue.ts   # Competing-consumers async queue prototype
 │   ├── Queue.ts                   # O(1) FIFO doubly-linked list
 │   └── RemovableQueue.ts          # O(1) FIFO queue with O(1) arbitrary node removal

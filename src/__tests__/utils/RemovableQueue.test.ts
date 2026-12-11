@@ -1,4 +1,4 @@
-import { RemovableQueue } from "../../utils/RemovableQueue";
+import { RemovableQueue } from "../../deprecated/RemovableQueue";
 
 describe("RemovableQueue", () => {
   it("tracks size, isEmpty, enqueue, peek, dequeue, and [Symbol.iterator]", () => {
